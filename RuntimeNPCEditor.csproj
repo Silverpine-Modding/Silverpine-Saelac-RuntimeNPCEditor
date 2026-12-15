@@ -3,7 +3,7 @@
     <TargetFramework>netstandard2.1</TargetFramework>
     <AssemblyName>RuntimeNPCEditor</AssemblyName>
     <Product>Runtime NPC Editor</Product>
-    <Version>2.12.3</Version>
+    <Version>2.13.0</Version>
     <LangVersion>latest</LangVersion>
     <Nullable>enable</Nullable>
     <CopyLocalLockFileAssemblies>true</CopyLocalLockFileAssemblies>
@@ -31,7 +31,11 @@
 
   <ItemGroup>
     <Compile Remove="tests\**\*.cs" />
-    <ProjectReference Include="..\ModdingTools\ModdingTools.csproj" />
+    <ProjectReference Include="..\ModdingTools\ModdingTools.csproj" Condition="'$(UseInstalledModdingTools)' != 'true'" />
+    <Reference Include="ModdingTools" Condition="'$(UseInstalledModdingTools)' == 'true'">
+      <HintPath>..\..\BepInEx\plugins\ModdingTools\ModdingTools.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
     <Reference Include="Assembly-CSharp">
       <HintPath>..\..\Silverpine_Data\Managed\Assembly-CSharp.dll</HintPath>
     </Reference>

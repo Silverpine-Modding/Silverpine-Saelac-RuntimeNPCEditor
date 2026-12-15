@@ -1,6 +1,6 @@
 # Runtime NPC Editor Save Injection Points
 
-This document describes how Runtime NPC Editor 2.8.0 selects save-scoped
+This document describes how Runtime NPC Editor 2.13.0 selects save-scoped
 data and injects it into Silverpine. Method names refer to
 [`Plugin.cs`](./Plugin.cs).
 
@@ -17,10 +17,7 @@ Runtime NPC Editor scopes individual override files by Silverpine's internal
   `SaveOverrides` entry, records save metadata, and writes that run's file.
 - Overrides from one run are not intentionally copied into another run.
 
-The separate `routine-catalog.json` file is global. It is not scoped to a run
-ID, so clean observed routines remain available when another save is started
-or loaded. The catalog supplies routine definitions to the editor; it does not
-apply routine overrides by itself.
+Routine discovery uses the loaded game. There is no global routine database.
 
 ## Startup registration
 
@@ -30,9 +27,8 @@ apply routine overrides by itself.
 2. Registers the NPC Editor with `InventoryModTools`.
 3. Loads every `saves/<runID>.json` file into `EditorDatabase`, migrating the
    former combined `overrides.json` when present.
-4. Loads `routine-catalog.json` into the in-memory observed-routine catalog.
-5. Applies every Harmony patch in the assembly.
-6. Subscribes `HandleFinishedLoadingSave` to
+4. Applies every Harmony patch in the assembly.
+5. Subscribes `HandleFinishedLoadingSave` to
    `SerializationManager.OnFinishedLoadingSave`.
 
 Silverpine destroys the Unity-native `BaseUnityPlugin` component shortly after
@@ -42,7 +38,7 @@ retained service must use `ReferenceEquals(Plugin.Instance, null)`, not
 Unity's overloaded `Plugin.Instance == null`, because Unity reports a destroyed
 component as null even while its managed fields and methods remain usable.
 
-`OnDestroy` saves metadata and the database. It intentionally does not
+`OnDestroy` closes any attached Modding Tools session. It does not
 unsubscribe the save-load event and does not unpatch Harmony.
 
 ## Save selection
@@ -56,7 +52,11 @@ unsubscribe the save-load event and does not unpatch Harmony.
 4. If the ID changed, select `Database.saves[runID]` when it already exists;
    otherwise use a temporary empty in-memory scope.
 5. Reset the deferred NPC-application pass.
-6. Immediately call `ApplyNpcOverridesToLoadedNpcs`.
+6. Let registration, the post-load callback or the deferred pass apply the data.
+
+The `SerializationManager.Load` prefix first closes any old editor, clears
+knowledge overlays, invalidates pending inference results and detaches the
+previous save. No override lookup runs while `loadingSave` is true.
 
 `TryGetActiveOverride` repeats the `SaveUI.runID` lookup before every
 field-specific injection. This prevents a stale `CurrentSave` reference from
@@ -74,12 +74,12 @@ one callback cannot reliably see every base and custom NPC.
 
 | Order | Game injection point | Runtime NPC Editor action |
 |---|---|---|
-| 1 | `Plugin.Awake` | Load both JSON databases, install Harmony patches, and subscribe to save completion. |
+| 1 | `Plugin.Awake` | Load per-save JSON files, install Harmony patches, and subscribe to save completion. |
 | 2 | `Player.Update` postfix | Call `RunManagedUpdate` even after Unity destroys the original plugin component. |
-| 3 | `RunManagedUpdate` | Refresh the run ID and schedule repeated applications when the loaded NPC count changes. |
+| 3 | `RunManagedUpdate` | Poll the run ID and registry count at most twice a second and schedule repeated applications when the count changes. |
 | 4 | `NeuralNPC.Start` postfix | Apply the selected save's direct overrides to that individual NPC as it starts. |
 | 5 | `CustomNPCManager.SpawnInNPCs` postfix, priority last | Refresh the save and reapply after custom NPC names and slot assignments are registered. |
-| 6 | `SerializationManager.OnFinishedLoadingSave` | After three `ActionQueue` frames, refresh identity, update metadata, save the database, and apply to all registered NPCs. |
+| 6 | `SerializationManager.OnFinishedLoadingSave` | After three `ActionQueue` frames, refresh identity and apply existing overrides to registered NPCs. |
 | 7 | Deferred application | Apply to all loaded NPCs eight times at 0.5-second intervals whenever the NPC registry count changes. |
 
 The three-frame delay after save completion allows deserialized objects and
@@ -103,10 +103,9 @@ Custom NPC slots are not persistence keys. A custom NPC may move between
 
 ## Direct NPC-state application
 
-`ApplyNpcOverridesToLoadedNpcs` enumerates `NeuralNPC.neuralNPCs` and calls
-`ApplyNpcOverride` for every loaded NPC.
-
-`ApplyNpcOverride` directly handles:
+`ApplyNpcOverridesToLoadedNpcs` indexes registered NPCs by stable key once
+per pass and looks up saved owners and their targets in that index.
+`ApplyNpcData` handles:
 
 - personality traits;
 - knowledge-definition synchronization;
@@ -154,10 +153,9 @@ game/custom-content description instead of its own override.
 `ApplyKnowledgeOverrides` updates the NPC's
 `CustomContentDefinition_NPC.knowledgeEntries`.
 
-- The original definition list is cloned once and retained in
-  `OriginalKnowledge`.
-- Each application reconstructs the working list from that original, then
-  replaces or adds the save-scoped entries.
+- The overlay tracks each inserted entry by reference and the original it
+  displaced. Run changes, registration and deletion undo only those changes.
+- Unchanged entries and cached word clouds are reused on subsequent calls.
 - Base NPCs without a definition receive a minimal enabled definition when
   there are mod knowledge entries.
 - A disabled vanilla override definition is not activated or mutated.
@@ -168,7 +166,7 @@ game/custom-content description instead of its own override.
 
 Harmony target: `Lorebook.GetConditionalLore`, prefix.
 
-The prefix refreshes save identity and synchronizes the speaking NPC before
+The prefix refreshes save identity and synchronizes only the speaker’s knowledge before
 the game selects lore. There is no postfix insertion: Silverpine's native
 word-cloud and relevance logic decides which synchronized entries appear in
 the resulting prompt.
@@ -220,43 +218,25 @@ The routine key is captured before mutation:
 Using the original key is essential because an edited routine may change the
 same activity strings used by its fallback signature.
 
-### Future or newly selected routines
+### Live discovery
 
-Harmony target: `NPCRoutineLibrary.GetNPCRoutine`, postfix.
+`NativeNPCEditorWindow.ResolveRoutines` builds temporary rows for the selected
+registered NPC. Normal active routines precede enabled `possibleRoutines`.
+For base NPCs only, `RoutinePreview.AddSchedule` calls
+`NPCRoutineLibrary.GetNPCRoutine(hour, npc.npcName)` for hours 0–23 and
+restores Unity RNG state in a finally block. There is no selector postfix.
+The existing custom Lua return-type guard is a separate gameplay prefix.
+Saved keys missing from the live preview remain editable as non-executable rows.
 
-The method arguments are `(int hour, NPCName npcName)`. The postfix uses the
-second argument (`__1`) as the owner; the hour must never be interpreted as an
-NPC enum value. The postfix records routines requested naturally by the game,
-resolves the NPC by stable storage key when possible, and mutates:
+### Starting and restoring actions
 
-- `targetPosition`;
-- `pathingActivity`;
-- `activity`;
-- `visibleActivity`.
-
-For early base-NPC calls that occur before the NPC registry is available, the
-base `NPCName` enum key is used directly.
-
-Opening the editor does not call `GetNPCRoutine` for all 24 hours. Its list is
-built from the active routine, definition-backed `possibleRoutines`, and clean
-permanently observed routines.
-
-### Active routine restored from a save
-
-Harmony target: `NPCRoutineExecutor.Deserialize`, postfix.
-
-The postfix observes the clean deserialized active routine and immediately
-applies its matching override. This is the injection point that allows changed
-coordinates and activity fields to affect a routine already active when the
-save loads.
-
-### Routines starting during play
-
-Harmony target: `NPCRoutineExecutor.StartNPCRoutine`, prefix.
-
-This path records newly active clean routines for the permanent catalog.
-Temporary/scripted override routines and routines already modified by Runtime
-NPC Editor are excluded to avoid contaminating the base catalog.
+The `NPCRoutineExecutor.StartNPCRoutine` prefix applies target and activity
+overrides before native pathing, only for a normal action on a registered NPC.
+The `Deserialize` postfix tracks the executor and current routine by reference
+without reading an unfinished run ID or custom slot. The post-registration
+pass checks that the same action is still active, recovers an unambiguous
+ID-less signature if necessary, applies edits once, and requests a new path
+only if the destination changed. Scripted overrides are excluded in both paths.
 
 ## Persistence files
 
@@ -264,19 +244,12 @@ NPC Editor are excluded to avoid contaminating the base catalog.
 
 - one file per `runID`;
 - contains save metadata and NPC overrides;
-- contains description, personality, numeric player relationship, player
-  title, knowledge, NPC relationships, and routine mutations.
+- contains description, personality, player title, knowledge, NPC relationships
+  and routine edits. Numeric player values are owned by the game's save.
 
 The pre-2.8 combined `overrides.json` is migrated once. Non-empty scopes become
 individual files, empty transient startup scopes are discarded, and the
 original is moved into the `legacy` directory.
-
-`BepInEx/config/RuntimeNPCEditor/routine-catalog.json`
-
-- keyed by stable NPC storage key and original routine key;
-- contains Base64 output from the game's `NPCRoutine.Serialize`;
-- global across saves;
-- supplies known clean routine definitions to the editor.
 
 ## Safe extension checklist
 

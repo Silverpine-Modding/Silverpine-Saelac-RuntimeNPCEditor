@@ -11,6 +11,14 @@ internal static class EditorDataRules
     internal static readonly IReadOnlyList<int> TotalCaps =
         Array.AsReadOnly(new[] { 14, 49, 79, 100 });
 
+    internal static string CustomNpcKey(string? name) =>
+        string.IsNullOrWhiteSpace(name) ? "" : "custom:" + name;
+
+    internal static bool IsUsableOwner(string? key) =>
+        !string.IsNullOrWhiteSpace(key) && key != "None"
+        && (!key!.StartsWith("custom:", StringComparison.Ordinal)
+            || !string.IsNullOrWhiteSpace(key.Substring("custom:".Length)));
+
     internal static bool IsSavedSelection(int index, int count) =>
         index >= 0 && index < count;
 

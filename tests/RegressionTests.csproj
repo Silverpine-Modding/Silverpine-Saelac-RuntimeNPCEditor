@@ -8,6 +8,8 @@
   </PropertyGroup>
   <ItemGroup>
     <Compile Include="../EditorDataRules.cs" Link="EditorDataRules.cs" />
+    <Compile Include="../KnowledgeOverlay.cs" Link="KnowledgeOverlay.cs" />
+    <Compile Include="../RoutinePreview.cs" Link="RoutinePreview.cs" />
     <Compile Include="../AtomicFile.cs" Link="AtomicFile.cs" />
     <Reference Include="Mono.Cecil">
       <HintPath>$(GameRoot)/BepInEx/core/Mono.Cecil.dll</HintPath>

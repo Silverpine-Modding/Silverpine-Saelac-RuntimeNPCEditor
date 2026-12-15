@@ -5,7 +5,7 @@ traits, and the destination/activity fields of their existing routines. Version
 2 uses native Silverpine button, font, input-field, transition, and scaling
 templates instead of IMGUI.
 
-**Current version:** 2.12.3
+**Current version:** 2.13.0
 
 The complete developer-facing save and prompt integration map is in
 [INJECTION_POINTS.md](./INJECTION_POINTS.md).
@@ -25,32 +25,29 @@ not install another copy beside RuntimeNPCEditor.
 6. Save the override.
 
 The description fields initially call the game's resolved public and private
-description paths. The routine browser does not make speculative hourly calls.
-For any NPC with definition-backed `possibleRoutines` (including base-NPC
-overrides), it instead clones those definitions directly. Browsing those
-routines therefore does not execute `GetTargetRoutineID` or produce
-schedule-script side effects.
-For other base routines, the plugin passively records each new normal routine
-when it becomes active (including an active routine restored from a save) and
-exposes those observed definitions in the editor. Temporary/scripted override
-routines and routines already modified by this editor are excluded so they do
-not contaminate the catalog. Base NPCs are keyed by their enum identity;
-custom NPCs are keyed by their final custom-content name instead of their
-temporary NPC slot, so their catalog follows them if slot assignments change.
+description paths. Browsing an NPC does not create an NPC override.
 
-The Routines tab also provides **Analyze / Catalog** for the selected routine.
-It rejects temporary scripted routines and editor-modified data, reports
-entries that are already known, and permanently records or refreshes a clean
-routine when appropriate.
+### Live routines
 
-Observed routines are permanently stored separately from save overrides in:
+Open **Routines** or click **Refresh** to read the selected NPC directly
+from the loaded game. The editor no longer records, loads or writes a
+global routine catalog. Old `routine-catalog.json` files can be archived.
+Your per-save edits do not depend on them.
 
-`BepInEx/config/RuntimeNPCEditor/routine-catalog.json`
+- **ACTIVE** is the current normal action. Scripted interruptions are excluded.
+- **DEFINED** comes from the NPC's enabled game definition. This works for
+  custom NPCs without executing their Lua selector or guessing at slot numbers.
+- A **time** is the first hour that returned the action in today's base-game
+  preview, using the same 24 hourly lookups as Silverpine's debug menu. The
+  preview restores Unity's random state. Weather, events and random choices
+  mean not every possible action will appear each day.
+- **SAVED** is an existing override that isn't in the live list. You can still
+  edit or remove it. The editor never starts a preview or a saved-only row.
 
-The catalog uses Base64-encoded output from the game's own
-`NPCRoutine.Serialize` implementation, preserving polymorphic routine
-arguments. It is global base-game knowledge rather than save-specific state and
-is loaded when the plugin starts.
+Repeated actions share one row by original routine key. Edits apply to the
+action, not the hour. Custom NPCs with entirely dynamic routines may show
+only their current action and previous edits. Custom overrides use the
+custom-content name, so changing slots does not move an edit to another NPC.
 
 The routine editor's **Pick World Tile** button temporarily hides the editor,
 closes the parent Modding Tools pause menu without releasing its session,
@@ -80,7 +77,7 @@ transient startup scopes are discarded during migration.
 Background load and prompt hooks may select an existing run-ID scope but do
 not create a missing one. A new scope is created, populated with save metadata,
 and written only when the in-game NPC Editor is first opened in that save.
-Save identity is refreshed again before every commit.
+The editor checks that the same run and NPC are still active before saving.
 
 The editor does not restart temporary/scripted override routines. A saved
 change will be applied when the corresponding normal routine is next created.
@@ -163,12 +160,16 @@ patches cannot overwrite it.
 
 ## Reliability and review
 
-Per-save override files and the routine catalog are written by atomic
-replacement, with the previous complete file retained as `.bak`. A per-save
+Per-save override files are written by atomic replacement, with the previous complete file retained as `.bak`. A per-save
 file that failed to load will not be overwritten with a new empty scope.
 Repair/restore that file and restart the game to re-enable saving its overrides.
 An unreadable legacy combined database does not prevent valid per-save files
 from loading.
+
+For a local build against the installed Modding Tools DLL, use
+`dotnet build -c Release -p:UseInstalledModdingTools=true` in this project.
+Run the regression harness with
+`dotnet run --project tests/RegressionTests.csproj -c Release -- bin/Release/netstandard2.1/RuntimeNPCEditor.dll`.
 
 The full source review for 2.12.2, fixed findings, remaining limitations, and
 manual in-game checks are recorded in [CODE_REVIEW_2.12.2.md](./CODE_REVIEW_2.12.2.md).

@@ -25,7 +25,7 @@ public sealed class Plugin : BaseUnityPlugin
 {
     public const string PluginGuid = "renegadex.silverpine.runtimenpceditor";
     public const string PluginName = "Runtime NPC Editor";
-    public const string PluginVersion = "2.12.3";
+    public const string PluginVersion = "2.13.0";
 
     internal static Plugin Instance = null!;
     internal static ManualLogSource Log = null!;
@@ -38,12 +38,16 @@ public sealed class Plugin : BaseUnityPlugin
         AccessTools.Field(typeof(SaveUI), "runID");
     private static readonly ConditionalWeakTable<NPCRoutine, RoutineIdentity>
         RoutineIdentities = new();
-    private static readonly Dictionary<string, Dictionary<string, NPCRoutine>>
-        ObservedRoutines = new();
-    private static RoutineCatalogDatabase RoutineCatalog = new();
     private static readonly Dictionary<CustomContentDefinition_NPC,
-        List<CustomContentDefinition_NPC.KnowledgeEntry>>
-        OriginalKnowledge = new();
+        KnowledgeOverlay<CustomContentDefinition_NPC.KnowledgeEntry>> KnowledgeOverlays = new();
+    private static readonly HashSet<CustomContentDefinition_NPC> SyntheticDefinitions = new();
+    private static readonly ConditionalWeakTable<NeuralNPC, PersonalityEdit> PersonalityEdits = new();
+    private sealed class PersonalityEdit
+    {
+        internal string Original = "";
+        internal string LastApplied = "";
+    }
+
     private sealed class RoutineIdentity
     {
         internal string Key = "";
@@ -61,6 +65,10 @@ public sealed class Plugin : BaseUnityPlugin
     private int observedLoadedNpcCount = -1;
     private int deferredOverrideApplyPasses;
     private float nextDeferredOverrideApplyTime;
+    private float nextRegistryCheck;
+    private int loadGeneration;
+    private static readonly ConditionalWeakTable<NPCRoutineExecutor, NPCRoutine>
+        RestoredRoutines = new();
 
     private void Awake()
     {
@@ -79,7 +87,6 @@ public sealed class Plugin : BaseUnityPlugin
             order: 300);
 
         LoadDatabase();
-        LoadRoutineCatalog();
         harmony = new Harmony(PluginGuid);
         harmony.PatchAll(typeof(Plugin).Assembly);
         SerializationManager.OnFinishedLoadingSave -=
@@ -95,20 +102,22 @@ public sealed class Plugin : BaseUnityPlugin
 
     internal void RunManagedUpdate()
     {
+        if (SerializationManager.loadingSave || Time.unscaledTime < nextRegistryCheck)
+            return;
+        nextRegistryCheck = Time.unscaledTime + 0.5f;
         RefreshSaveIdentity();
         ApplyDeferredLoadedNpcOverrides();
     }
 
     private void ApplyDeferredLoadedNpcOverrides()
     {
-        if (string.IsNullOrEmpty(currentRunId)
+        if (string.IsNullOrEmpty(currentRunId) || currentRunId != ActiveRunId()
             || NeuralNPC.neuralNPCs == null)
         {
             return;
         }
 
-        int loadedNpcCount = NeuralNPC.neuralNPCs.Values.Count(
-            npc => npc != null);
+        int loadedNpcCount = NeuralNPC.neuralNPCs.Count;
         if (loadedNpcCount != observedLoadedNpcCount)
         {
             observedLoadedNpcCount = loadedNpcCount;
@@ -128,12 +137,24 @@ public sealed class Plugin : BaseUnityPlugin
         nextDeferredOverrideApplyTime = Time.unscaledTime + 0.5f;
     }
 
+    // The BepInEx bootstrap object can be destroyed while the managed
+    // service and Player.Update patch continue to run.
     private void OnDestroy()
     {
-        UpdateCurrentSaveMetadata();
         modToolsSession?.Close();
         modToolsSession = null;
-        SaveDatabase();
+    }
+
+    internal void BeforeLoad()
+    {
+        loadGeneration++;
+        pendingKnowledgeSave = null;
+        currentRunId = "";
+        CurrentSave = new SaveOverrides();
+        if (editorWindow != null || modToolsSession != null)
+            CloseEditor();
+        ClearKnowledgeOverlays();
+        nextRegistryCheck = 0;
     }
 
     private static void HandleFinishedLoadingSave()
@@ -163,9 +184,9 @@ public sealed class Plugin : BaseUnityPlugin
     {
         try
         {
+            if (string.IsNullOrWhiteSpace(ActiveRunId()))
+                return;
             RefreshSaveIdentity();
-            UpdateCurrentSaveMetadata();
-            SaveDatabase();
             ApplyNpcOverridesToLoadedNpcs();
         }
         catch (Exception exception)
@@ -191,7 +212,8 @@ public sealed class Plugin : BaseUnityPlugin
                     "NPC Editor cannot open before InventoryUI exists.");
                 return;
             }
-            BindEditorToCurrentSave();
+            if (!BindEditorToCurrentSave())
+                return;
             editorWindow = NativeNPCEditorWindow.Create(
                 InventoryUI.Instance,
                 CloseEditor);
@@ -205,13 +227,16 @@ public sealed class Plugin : BaseUnityPlugin
 
     internal bool IsConfiguredTogglePressed()
     {
-        return Input.GetKeyDown(KeyCode.F8)
-            || openShortcut.Value.IsDown();
+        return openShortcut.Value.IsDown();
     }
 
     private void OpenFromModTools(ModToolSession session)
     {
-        BindEditorToCurrentSave();
+        if (!BindEditorToCurrentSave())
+        {
+            session.Close();
+            return;
+        }
         modToolsSession?.Close();
         modToolsSession = session;
         session.Closed += () => OnModToolsSessionClosed(session);
@@ -242,11 +267,15 @@ public sealed class Plugin : BaseUnityPlugin
         CloseEditor();
     }
 
-    private void BindEditorToCurrentSave()
+    private bool BindEditorToCurrentSave()
     {
+        string runId = ActiveRunId();
+        if (string.IsNullOrWhiteSpace(runId) || Player.Instance == null)
+            return false;
         RefreshSaveIdentity(createIfMissing: true);
         UpdateCurrentSaveMetadata();
         SaveDatabase();
+        return true;
     }
 
     internal void CloseEditor()
@@ -258,7 +287,8 @@ public sealed class Plugin : BaseUnityPlugin
         ModToolSession? session = modToolsSession;
         modToolsSession = null;
         session?.Close();
-        _ = GeneratePendingKnowledgeWordClouds(CurrentSave);
+        if (IsActiveKnowledgeSave(CurrentSave))
+            _ = GeneratePendingKnowledgeWordClouds(CurrentSave);
     }
 
     private async Task GeneratePendingKnowledgeWordClouds(
@@ -269,6 +299,7 @@ public sealed class Plugin : BaseUnityPlugin
             pendingKnowledgeSave = save;
             return;
         }
+        int generation = loadGeneration;
         generatingKnowledgeWordClouds = true;
         try
         {
@@ -284,10 +315,11 @@ public sealed class Plugin : BaseUnityPlugin
                 {
                     try
                     {
-                        if (!IsActiveKnowledgeSave(save)
+                        if (generation != loadGeneration || !IsActiveKnowledgeSave(save)
                             || InferenceServerSetupHandler.Instance == null)
                             return;
-                        if (!npcPair.Value.knowledge.Contains(entry))
+                        if (!save.npcs.TryGetValue(npcPair.Key, out var owner)
+                            || !owner.knowledge.Contains(entry))
                             continue;
                         string npcName = npcPair.Key.StartsWith(
                             "custom:", StringComparison.Ordinal)
@@ -308,10 +340,11 @@ public sealed class Plugin : BaseUnityPlugin
                                     StringComparison.OrdinalIgnoreCase));
                         // A save switch, deletion, or replacement while awaiting
                         // inference must not update a different save/NPC/entry.
-                        if (!IsActiveKnowledgeSave(save))
+                        if (generation != loadGeneration || !IsActiveKnowledgeSave(save))
                             return;
+                        if (cloud == null || cloud.IsEmpty())
+                            continue;
                         if (!save.npcs.TryGetValue(npcPair.Key, out NpcOverride active)
-                            || !ReferenceEquals(active, npcPair.Value)
                             || !active.knowledge.Contains(entry))
                             continue;
                         entry.nouns = cloud.nouns;
@@ -320,9 +353,18 @@ public sealed class Plugin : BaseUnityPlugin
                         entry.keywords = cloud.keywords;
                         entry.wordCloudDirty = false;
                         entry.playerNameResolvedInWordCloud = true;
-                        WriteSaveFile(save.saveInfo.runId, save);
+                        active.knowledge = new List<KnowledgeOverride>(active.knowledge);
+                        try
+                        {
+                            WriteSaveFile(save.saveInfo.runId, save);
+                        }
+                        catch
+                        {
+                            entry.wordCloudDirty = true;
+                            throw;
+                        }
                         ApplyKnowledgeForStorageKey(
-                            npcPair.Key, npcPair.Value);
+                            npcPair.Key, active);
                     }
                     catch (Exception exception)
                     {
@@ -345,12 +387,14 @@ public sealed class Plugin : BaseUnityPlugin
         }
     }
 
-    private static bool IsActiveKnowledgeSave(SaveOverrides save) =>
-        Player.Instance != null && SaveUI.Instance != null && RunIdField != null
-        && ReferenceEquals(CurrentSave, save)
-        && !string.IsNullOrEmpty(save.saveInfo.runId)
-        && string.Equals(RunIdField.GetValue(SaveUI.Instance) as string,
-            save.saveInfo.runId, StringComparison.Ordinal);
+    private static string ActiveRunId() =>
+        SerializationManager.loadingSave || SaveUI.Instance == null || RunIdField == null
+            ? "" : RunIdField.GetValue(SaveUI.Instance) as string ?? "";
+
+    internal static bool IsActiveKnowledgeSave(SaveOverrides save) =>
+        Player.Instance != null && ReferenceEquals(CurrentSave, save)
+        && !string.IsNullOrWhiteSpace(save.saveInfo.runId)
+        && ActiveRunId() == save.saveInfo.runId;
 
     private static void ApplyKnowledgeForStorageKey(
         string storageKey,
@@ -367,13 +411,8 @@ public sealed class Plugin : BaseUnityPlugin
 
     internal void RefreshSaveIdentity(bool createIfMissing = false)
     {
-        if (SaveUI.Instance == null)
-            return;
-        if (RunIdField == null)
-            return;
-
-        string runId = RunIdField.GetValue(SaveUI.Instance) as string ?? "";
-        if (string.IsNullOrEmpty(runId))
+        string runId = ActiveRunId();
+        if (string.IsNullOrWhiteSpace(runId))
             return;
         if (runId == currentRunId)
         {
@@ -390,11 +429,9 @@ public sealed class Plugin : BaseUnityPlugin
             return;
         }
 
-        // Definitions can survive a save switch. Remove this run's inserted
-        // knowledge before another run uses those same definition instances.
-        foreach (var original in OriginalKnowledge)
-            original.Key.knowledgeEntries = original.Value.DeepClone();
-        OriginalKnowledge.Clear();
+        if (editorWindow != null || modToolsSession != null)
+            CloseEditor();
+        ClearKnowledgeOverlays();
         currentRunId = runId;
         observedLoadedNpcCount = -1;
         deferredOverrideApplyPasses = 8;
@@ -406,7 +443,6 @@ public sealed class Plugin : BaseUnityPlugin
                 Database.saves[runId] = save;
         }
         CurrentSave = save;
-        ApplyNpcOverridesToLoadedNpcs();
     }
 
     internal static bool TryGetActiveOverride(
@@ -414,29 +450,41 @@ public sealed class Plugin : BaseUnityPlugin
         out NpcOverride data)
     {
         data = null!;
-        if (SaveUI.Instance == null || RunIdField == null)
-            return false;
-
-        string runId =
-            RunIdField.GetValue(SaveUI.Instance) as string ?? "";
-        if (string.IsNullOrEmpty(runId)
-            || !Database.saves.TryGetValue(
-                runId, out SaveOverrides activeSave))
-        {
-            return false;
-        }
-
-        CurrentSave = activeSave;
-        return activeSave.npcs.TryGetValue(storageKey, out data);
+        string runId = ActiveRunId();
+        return storageKey.Length != 0 && runId.Length != 0
+            && Database.saves.TryGetValue(runId, out SaveOverrides activeSave)
+            && activeSave.npcs.TryGetValue(storageKey, out data);
     }
 
     internal static void ApplyNpcOverridesToLoadedNpcs()
     {
-        if (NeuralNPC.neuralNPCs == null)
+        if (NeuralNPC.neuralNPCs == null || CurrentSave.npcs.Count == 0)
             return;
-
-        foreach (NeuralNPC npc in NeuralNPC.neuralNPCs.Values)
-            ApplyNpcOverride(npc);
+        var registered = new Dictionary<string, NeuralNPC>();
+        foreach (var owner in NeuralNPC.neuralNPCs)
+        {
+            NeuralNPC npc = owner.Value;
+            if (npc == null || npc.npcName != owner.Key)
+                continue;
+            string key = GetNpcStorageKey(npc);
+            if (key.Length != 0)
+                registered[key] = npc;
+        }
+        foreach (var pair in CurrentSave.npcs)
+        {
+            if (!registered.TryGetValue(pair.Key, out NeuralNPC npc))
+                continue;
+            try
+            {
+                ApplyNpcData(npc, pair.Value, registered);
+                if (pair.Value.routines.Count != 0)
+                    RestoreLoadedRoutine(npc);
+            }
+            catch (Exception error)
+            {
+                Log.LogWarning($"Could not apply overrides for {pair.Key}: {error.Message}");
+            }
+        }
     }
 
     internal static void ApplyNpcOverride(NeuralNPC npc)
@@ -444,45 +492,94 @@ public sealed class Plugin : BaseUnityPlugin
         string key = GetNpcStorageKey(npc);
         if (!TryGetActiveOverride(key, out NpcOverride data))
             return;
-        if (data.personalityEnabled)
-        {
-            npc.personalityTraits = data.personalityTraits;
-        }
-        // Numeric player relationships are one-time edits to native save
-        // state. Never replay them during loading or prompt synchronization.
-        ApplyKnowledgeOverrides(npc, data);
-        ApplyNpcRelationshipOverrides(npc, data);
+        ApplyNpcData(npc, data, null);
     }
 
-    internal static void ApplyKnowledgeOverrides(
-        NeuralNPC npc,
-        NpcOverride data)
+    private static void ApplyNpcData(NeuralNPC npc, NpcOverride data,
+        Dictionary<string, NeuralNPC>? registered)
+    {
+        ApplyPersonality(npc, data);
+        // Numeric player relationships are one-time edits to native save
+        // state. Never replay them during loading or prompt synchronization.
+        if (data.knowledge.Count != 0)
+            ApplyKnowledgeOverrides(npc, data);
+        if (data.relationships.Count != 0)
+            ApplyNpcRelationshipOverrides(npc, data, registered);
+    }
+
+    internal static void ApplyPersonality(NeuralNPC npc, NpcOverride data)
+    {
+        PersonalityEdits.TryGetValue(npc, out PersonalityEdit previous);
+        if (!data.personalityEnabled)
+        {
+            if (previous != null && npc.personalityTraits == previous.LastApplied)
+                npc.personalityTraits = previous.Original;
+            PersonalityEdits.Remove(npc);
+            return;
+        }
+        if (previous == null)
+        {
+            previous = new PersonalityEdit { Original = npc.personalityTraits };
+            PersonalityEdits.Add(npc, previous);
+        }
+        else if (npc.personalityTraits != previous.LastApplied)
+            previous.Original = npc.personalityTraits;
+        npc.personalityTraits = previous.LastApplied = data.personalityTraits;
+    }
+
+    private static void RemoveSyntheticDefinition(CustomContentDefinition_NPC definition)
+    {
+        if (SyntheticDefinitions.Remove(definition) && definition.knowledgeEntries.Count == 0
+            && CustomContentDefinition_NPC.loaded.TryGetValue(definition.customContentName, out var live)
+            && ReferenceEquals(live, definition))
+            CustomContentDefinition_NPC.loaded.Remove(definition.customContentName);
+    }
+
+    internal static void ClearKnowledgeOverlays()
+    {
+        foreach (var pair in KnowledgeOverlays)
+        {
+            pair.Value.Clear(pair.Key.knowledgeEntries);
+            RemoveSyntheticDefinition(pair.Key);
+        }
+        KnowledgeOverlays.Clear();
+    }
+
+    internal static void ApplyKnowledgeOverrides(NeuralNPC npc, NpcOverride data)
     {
         string name = npc.GetFinalName();
-        if (!CustomContentDefinition_NPC.loaded.TryGetValue(
-                name, out CustomContentDefinition_NPC definition))
+        if (!CustomContentDefinition_NPC.loaded.TryGetValue(name, out var definition))
         {
-            if (data.knowledge.Count == 0)
+            if (data.knowledge.Count == 0 || npc.IsCustomNPC())
                 return;
             definition = new CustomContentDefinition_NPC
             {
-                customContentName = name,
-                enabled = true,
-                overrideExisting = !npc.IsCustomNPC()
+                customContentName = name, enabled = true, overrideExisting = true
             };
             CustomContentDefinition_NPC.loaded[name] = definition;
+            SyntheticDefinitions.Add(definition);
         }
-        else if (!IsNativeKnowledgeDefinitionActive(npc, definition))
+
+        string player = Player.Instance != null ? Player.Instance.playerName : "";
+        var entries = definition.knowledgeEntries;
+        KnowledgeOverlays.TryGetValue(definition, out var overlay);
+        if (data.knowledge.Count == 0 || !IsNativeKnowledgeDefinitionActive(npc, definition))
         {
-            // Do not activate or mutate a disabled vanilla override. Its other
-            // description, routine, and relationship fields must stay disabled.
+            overlay?.Clear(entries);
+            KnowledgeOverlays.Remove(definition);
+            RemoveSyntheticDefinition(definition);
             return;
         }
-        if (!OriginalKnowledge.ContainsKey(definition))
-            OriginalKnowledge[definition] = definition.knowledgeEntries.DeepClone();
+        if (overlay == null)
+        {
+            overlay = new KnowledgeOverlay<CustomContentDefinition_NPC.KnowledgeEntry>();
+            KnowledgeOverlays.Add(definition, overlay);
+        }
+        else if (overlay.IsCurrent(entries, data.knowledge, player))
+            return;
+        else
+            overlay.Clear(entries);
 
-        definition.knowledgeEntries =
-            OriginalKnowledge[definition].DeepClone();
         foreach (KnowledgeOverride edited in data.knowledge)
         {
             var runtimeEntry =
@@ -498,11 +595,9 @@ public sealed class Plugin : BaseUnityPlugin
             int existingIndex = definition.knowledgeEntries.FindIndex(
                 entry => KnowledgeNamesMatch(
                     entry.entryName, edited.entryName, name));
-            if (existingIndex >= 0)
-                definition.knowledgeEntries[existingIndex] = runtimeEntry;
-            else
-                definition.knowledgeEntries.Add(runtimeEntry);
+            overlay.Install(entries, existingIndex, runtimeEntry);
         }
+        overlay.Finish(entries, data.knowledge, player);
     }
 
     internal static bool IsNativeKnowledgeDefinitionActive(
@@ -513,8 +608,8 @@ public sealed class Plugin : BaseUnityPlugin
 
     internal static List<CustomContentDefinition_NPC.KnowledgeEntry>
         GetOriginalKnowledge(CustomContentDefinition_NPC definition) =>
-        OriginalKnowledge.TryGetValue(definition, out var entries)
-            ? entries : definition.knowledgeEntries;
+        KnowledgeOverlays.TryGetValue(definition, out var overlay)
+            ? overlay.Originals(definition.knowledgeEntries) : definition.knowledgeEntries;
 
     internal static bool KnowledgeNamesMatch(
         string first, string second, string npcName) =>
@@ -529,16 +624,21 @@ public sealed class Plugin : BaseUnityPlugin
 
     internal static void ApplyNpcRelationshipOverrides(
         NeuralNPC npc,
-        NpcOverride data)
+        NpcOverride data,
+        Dictionary<string, NeuralNPC>? registered = null)
     {
         if (NeuralNPC.neuralNPCs == null)
             return;
         foreach (KeyValuePair<string, RelationshipOverride> pair
                  in data.relationships)
         {
-            NeuralNPC? target = NeuralNPC.neuralNPCs.Values.FirstOrDefault(
-                candidate => candidate != null
-                    && GetNpcStorageKey(candidate) == pair.Key);
+            NeuralNPC? target;
+            if (registered != null)
+                registered.TryGetValue(pair.Key, out target);
+            else
+                target = NeuralNPC.neuralNPCs.Values.FirstOrDefault(
+                    candidate => IsRegistered(candidate)
+                        && GetNpcStorageKey(candidate) == pair.Key);
             if (target == null || target == npc)
                 continue;
             NPCRelationship relationship = (NPCRelationship)Mathf.Clamp(
@@ -577,13 +677,20 @@ public sealed class Plugin : BaseUnityPlugin
             npc.customRelationshipNames[target] = value.Trim();
     }
 
-    internal static string GetNpcStorageKey(NeuralNPC npc) =>
-        npc.IsCustomNPC()
-            ? "custom:" + npc.GetFinalName()
-            : npc.npcName.ToString();
+    internal static string GetNpcStorageKey(NeuralNPC npc)
+    {
+        if (npc == null || npc.npcName == NPCName.None)
+            return "";
+        if (!npc.IsCustomNPC())
+            return npc.npcName.ToString();
+        return npc.TryGetComponent(out CustomNPCHandler handler)
+            ? EditorDataRules.CustomNpcKey(handler.customContentName) : "";
+    }
 
-    internal static string GetBaseNpcStorageKey(NPCName npcName) =>
-        npcName.ToString();
+    internal static bool IsRegistered(NeuralNPC? npc) =>
+        npc != null && NeuralNPC.neuralNPCs != null
+        && NeuralNPC.neuralNPCs.TryGetValue(npc.npcName, out NeuralNPC owner)
+        && ReferenceEquals(owner, npc) && GetNpcStorageKey(npc).Length != 0;
 
     internal static string GetRoutineKey(NPCRoutine routine)
     {
@@ -608,292 +715,63 @@ public sealed class Plugin : BaseUnityPlugin
             + Normalize(routine.visibleActivity);
     }
 
-    internal static void RememberOriginalRoutineKey(NPCRoutine routine)
+    internal static void RememberOriginalRoutineKey(NPCRoutine routine, string? key = null)
     {
-        RoutineIdentities.Remove(routine);
-        RoutineIdentities.Add(
-            routine,
-            new RoutineIdentity { Key = CreateRoutineKey(routine) });
+        if (!RoutineIdentities.TryGetValue(routine, out _))
+            RoutineIdentities.Add(routine,
+                new RoutineIdentity { Key = key ?? CreateRoutineKey(routine) });
     }
 
     internal static void RecoverSavedRoutineIdentity(
         NeuralNPC? npc, NPCRoutine? routine)
     {
         if (npc == null || routine == null
+            || RoutineIdentities.TryGetValue(routine, out _)
             || !TryGetActiveOverride(GetNpcStorageKey(npc), out NpcOverride data)
-            || data.routines.ContainsKey(CreateRoutineKey(routine)))
+            || data.routines.Count == 0)
+            return;
+        string key = CreateRoutineKey(routine);
+        if (!key.StartsWith("sig:", StringComparison.Ordinal) || data.routines.ContainsKey(key))
             return;
         // ID-less routines serialize the edited activity text. Recover their
         // original key only if the stored edited fields identify one override.
         var matches = data.routines.Where(pair =>
-            pair.Value.targetX == routine.targetPosition.x
+            pair.Key.StartsWith("sig:", StringComparison.Ordinal)
+            && pair.Value.targetX == routine.targetPosition.x
             && pair.Value.targetY == routine.targetPosition.y
-            && pair.Value.pathingActivity == routine.pathingActivity
-            && pair.Value.activity == routine.activity
-            && pair.Value.visibleActivity == routine.visibleActivity).ToArray();
+            && RoutineText(pair.Value.pathingActivity) == routine.pathingActivity
+            && RoutineText(pair.Value.activity) == routine.activity
+            && RoutineText(pair.Value.visibleActivity) == routine.visibleActivity).ToArray();
         if (matches.Length != 1)
             return;
-        RoutineIdentities.Remove(routine);
-        RoutineIdentities.Add(routine,
-            new RoutineIdentity { Key = matches[0].Key });
+        RememberOriginalRoutineKey(routine, matches[0].Key);
     }
 
-    internal static void ObserveRoutine(
-        string npcKey,
-        NPCRoutine routine)
+    // Serialized executors are restored before both SaveUI.runID and custom
+    // slot registration. Only inspect live, registered owners after loading.
+    internal static void TrackLoadedRoutine(NPCRoutineExecutor executor)
     {
-        try
-        {
-            string key = CreateRoutineKey(routine);
-            if (!ObservedRoutines.TryGetValue(
-                    npcKey, out Dictionary<string, NPCRoutine> observed))
-            {
-                observed = new Dictionary<string, NPCRoutine>();
-                ObservedRoutines[npcKey] = observed;
-            }
-            NPCRoutine clone = routine.DeepClone();
-            RememberOriginalRoutineKey(clone);
-            observed[key] = clone;
-            if (!RoutineCatalog.npcs.TryGetValue(
-                    npcKey, out Dictionary<string, string> catalog))
-            {
-                catalog = new Dictionary<string, string>();
-                RoutineCatalog.npcs[npcKey] = catalog;
-            }
-            string serialized = SerializeRoutine(clone);
-            if (!catalog.TryGetValue(key, out string existing)
-                || existing != serialized)
-            {
-                catalog[key] = serialized;
-                SaveRoutineCatalog();
-            }
-        }
-        catch (Exception exception)
-        {
-            Log.LogWarning(
-                $"Could not remember routine for {npcKey}: "
-                + exception.Message);
-        }
+        RestoredRoutines.Remove(executor);
+        if (executor.currentRoutine != null && !executor.IsCurrentRoutineOverrideRoutine())
+            RestoredRoutines.Add(executor, executor.currentRoutine);
     }
 
-    internal static void ObserveActiveBaseRoutine(
-        NPCRoutineExecutor executor,
-        NPCRoutine? routine)
+    private static void RestoreLoadedRoutine(NeuralNPC npc)
     {
-        try
+        if (!npc.TryGetComponent(out NPCRoutineExecutor executor)
+            || !RestoredRoutines.TryGetValue(executor, out NPCRoutine routine))
+            return;
+        RestoredRoutines.Remove(executor);
+        if (!ReferenceEquals(executor.currentRoutine, routine)
+            || executor.IsCurrentRoutineOverrideRoutine())
+            return;
+        RecoverSavedRoutineIdentity(npc, routine);
+        Vector2Int before = routine.targetPosition;
+        ApplyRoutineOverride(npc, routine, restored: true);
+        if (before != routine.targetPosition)
         {
-            NeuralNPC? npc = executor.neuralNPC;
-            if (npc == null
-                || routine == null
-                || executor.IsCurrentRoutineOverrideRoutine()
-                || IsEditorModifiedRoutine(npc, routine))
-            {
-                return;
-            }
-
-            RememberOriginalRoutineKey(routine);
-            ObserveRoutine(GetNpcStorageKey(npc), routine);
-        }
-        catch (Exception exception)
-        {
-            Log.LogWarning(
-                "Could not inspect an active routine: "
-                + exception.Message);
-        }
-    }
-
-    private static bool IsEditorModifiedRoutine(
-        NeuralNPC npc,
-        NPCRoutine routine)
-    {
-        if (!TryGetActiveOverride(
-                GetNpcStorageKey(npc), out NpcOverride npcOverride))
-        {
-            return false;
-        }
-
-        string key = GetRoutineKey(routine);
-        if (npcOverride.routines.ContainsKey(key))
-            return true;
-
-        return npcOverride.routines.Values.Any(edited =>
-            edited.targetX == routine.targetPosition.x
-            && edited.targetY == routine.targetPosition.y
-            && edited.pathingActivity == routine.pathingActivity
-            && edited.activity == routine.activity
-            && edited.visibleActivity == routine.visibleActivity);
-    }
-
-    internal static List<NPCRoutine> GetObservedRoutines(NeuralNPC npc)
-    {
-        string npcKey = GetNpcStorageKey(npc);
-        if (!ObservedRoutines.TryGetValue(
-                npcKey, out Dictionary<string, NPCRoutine> observed))
-            return new List<NPCRoutine>();
-        return observed.Values.Select(routine =>
-        {
-            NPCRoutine clone = routine.DeepClone();
-            RememberOriginalRoutineKey(clone);
-            return clone;
-        }).ToList();
-    }
-
-    internal static string AnalyzeAndRecordRoutine(
-        NeuralNPC npc,
-        NPCRoutine routine,
-        bool isActive)
-    {
-        NPCRoutineExecutor? executor =
-            npc.GetComponent<NPCRoutineExecutor>();
-        if (isActive
-            && executor != null
-            && executor.IsCurrentRoutineOverrideRoutine())
-        {
-            return "Not recorded: this is a temporary/scripted override "
-                + "routine, not the NPC's normal schedule.";
-        }
-
-        if (IsEditorModifiedRoutine(npc, routine))
-        {
-            return "Not recorded: this routine contains an NPC Editor "
-                + "override, so it is not clean base/custom-content data.";
-        }
-
-        string npcKey = GetNpcStorageKey(npc);
-        string routineKey = CreateRoutineKey(routine);
-        string serialized;
-        try
-        {
-            serialized = SerializeRoutine(routine);
-        }
-        catch (Exception exception)
-        {
-            return "Not recorded: the routine could not be serialized ("
-                + exception.Message + ").";
-        }
-
-        if (RoutineCatalog.npcs.TryGetValue(
-                npcKey, out Dictionary<string, string> catalog)
-            && catalog.TryGetValue(routineKey, out string existing)
-            && existing == serialized)
-        {
-            return "Catalog check: this clean routine is already in the "
-                + "permanent record.";
-        }
-
-        bool updatingExisting =
-            catalog != null && catalog.ContainsKey(routineKey);
-        ObserveRoutine(npcKey, routine);
-        return updatingExisting
-            ? "Catalog check: the routine was clean and its permanent "
-                + "record was updated."
-            : "Catalog check: the routine was clean and has been added "
-                + "to the permanent record.";
-    }
-
-    internal static bool TryGetOriginalRoutine(
-        NeuralNPC npc,
-        string key,
-        out NPCRoutine routine)
-    {
-        routine = null!;
-        string npcKey = GetNpcStorageKey(npc);
-        if (!ObservedRoutines.TryGetValue(
-                npcKey, out Dictionary<string, NPCRoutine> observed)
-            || !observed.TryGetValue(key, out NPCRoutine original))
-            return false;
-        routine = original.DeepClone();
-        RememberOriginalRoutineKey(routine);
-        return true;
-    }
-
-    private static string RoutineCatalogPath =>
-        Path.Combine(
-            Paths.ConfigPath,
-            "RuntimeNPCEditor",
-            "routine-catalog.json");
-
-    private static string SerializeRoutine(NPCRoutine routine)
-    {
-        using var stream = new MemoryStream();
-        using var writer = new BinaryWriter(stream);
-        routine.Serialize(writer);
-        writer.Flush();
-        return Convert.ToBase64String(stream.ToArray());
-    }
-
-    private static NPCRoutine DeserializeRoutine(string encoded)
-    {
-        byte[] bytes = Convert.FromBase64String(encoded);
-        using var stream = new MemoryStream(bytes);
-        using var reader = new BinaryReader(stream);
-        var routine = new NPCRoutine();
-        routine.Deserialize(reader);
-        return routine;
-    }
-
-    private static void LoadRoutineCatalog()
-    {
-        try
-        {
-            if (File.Exists(RoutineCatalogPath))
-            {
-                RoutineCatalog =
-                    JsonConvert.DeserializeObject<RoutineCatalogDatabase>(
-                        File.ReadAllText(RoutineCatalogPath))
-                    ?? new RoutineCatalogDatabase();
-            }
-
-            foreach (KeyValuePair<string, Dictionary<string, string>> npcEntry
-                     in RoutineCatalog.npcs)
-            {
-                var observed = new Dictionary<string, NPCRoutine>();
-                foreach (KeyValuePair<string, string> routineEntry
-                         in npcEntry.Value)
-                {
-                    try
-                    {
-                        NPCRoutine routine =
-                            DeserializeRoutine(routineEntry.Value);
-                        RememberOriginalRoutineKey(routine);
-                        observed[routineEntry.Key] = routine;
-                    }
-                    catch (Exception exception)
-                    {
-                        Log.LogWarning(
-                            $"Could not load catalog routine "
-                            + $"{npcEntry.Key}/{routineEntry.Key}: "
-                            + exception.Message);
-                    }
-                }
-                if (observed.Count > 0)
-                    ObservedRoutines[npcEntry.Key] = observed;
-            }
-        }
-        catch (Exception exception)
-        {
-            Log.LogError(
-                "Could not load the routine catalog: " + exception);
-            RoutineCatalog = new RoutineCatalogDatabase();
-        }
-    }
-
-    private static void SaveRoutineCatalog()
-    {
-        try
-        {
-            Directory.CreateDirectory(
-                Path.GetDirectoryName(RoutineCatalogPath));
-            AtomicFile.WriteAllText(
-                RoutineCatalogPath,
-                JsonConvert.SerializeObject(
-                    RoutineCatalog,
-                    Formatting.Indented));
-        }
-        catch (Exception exception)
-        {
-            Log.LogError(
-                "Could not save the routine catalog: " + exception);
+            executor.arrivedAtInitialRoutineTargetPosition = false;
+            executor.SetPathToCurrentRoutineTargetPosition();
         }
     }
 
@@ -901,29 +779,13 @@ public sealed class Plugin : BaseUnityPlugin
         (value ?? "").Trim().ToLowerInvariant();
 
     internal static void ApplyRoutineOverride(
-        NPCName npcName,
-        NPCRoutine routine)
-    {
-        if (!TryGetActiveOverride(
-                npcName.ToString(), out NpcOverride npc))
-            return;
-
-        string key = GetRoutineKey(routine);
-        if (!npc.routines.TryGetValue(key, out RoutineOverride data))
-            return;
-
-        routine.targetPosition = new Vector2Int(data.targetX, data.targetY);
-        routine.pathingActivity = data.pathingActivity;
-        routine.activity = data.activity;
-        routine.visibleActivity = data.visibleActivity;
-    }
-
-    internal static void ApplyRoutineOverride(
         NeuralNPC npc,
-        NPCRoutine routine)
+        NPCRoutine routine,
+        bool restored = false)
     {
         if (!TryGetActiveOverride(
-                GetNpcStorageKey(npc), out NpcOverride npcOverride))
+                GetNpcStorageKey(npc), out NpcOverride npcOverride)
+            || npcOverride.routines.Count == 0)
             return;
 
         string key = GetRoutineKey(routine);
@@ -931,16 +793,25 @@ public sealed class Plugin : BaseUnityPlugin
                 key, out RoutineOverride data))
             return;
 
+        RememberOriginalRoutineKey(routine, key);
         routine.targetPosition = new Vector2Int(data.targetX, data.targetY);
-        routine.pathingActivity = data.pathingActivity;
-        routine.activity = data.activity;
-        routine.visibleActivity = data.visibleActivity;
+        // StartNPCRoutine expands this placeholder itself. Restoring a
+        // serialized routine bypasses Start, so mirror that expansion there.
+        routine.pathingActivity = restored ? RoutineText(data.pathingActivity) : data.pathingActivity;
+        routine.activity = restored ? RoutineText(data.activity) : data.activity;
+        routine.visibleActivity = restored ? RoutineText(data.visibleActivity) : data.visibleActivity;
+    }
+
+    private static string RoutineText(string text)
+    {
+        return Player.Instance == null ? text : text.Replace("%PLAYER_NAME%", Player.Instance.playerName);
     }
 
     internal static string GetOriginalResolvedDescription(
         NeuralNPC npc,
         bool isPrivate)
     {
+        bool previous = suppressDescriptionOverride;
         suppressDescriptionOverride = true;
         try
         {
@@ -955,20 +826,40 @@ public sealed class Plugin : BaseUnityPlugin
         }
         finally
         {
-            suppressDescriptionOverride = false;
+            suppressDescriptionOverride = previous;
         }
     }
 
     internal static bool SuppressDescriptionOverride =>
         suppressDescriptionOverride;
 
-    internal static void Commit()
+    internal static void Commit(SaveOverrides save, string key, NpcOverride draft,
+        string? reversePairKey)
     {
-        Instance.RefreshSaveIdentity(createIfMissing: true);
+        if (!IsActiveKnowledgeSave(save) || Instance.currentRunId != save.saveInfo.runId
+            || !EditorDataRules.IsUsableOwner(key))
+            throw new InvalidOperationException("The active save changed. Reopen the editor.");
+
+        // Publish only after the atomic write succeeds. A failed edit must
+        // never be picked up by the next prompt or an unrelated later save.
         Instance.UpdateCurrentSaveMetadata();
-        // Unlike background persistence, a user action must surface failure
-        // instead of displaying a success message after an unsuccessful write.
-        Instance.WriteSaveFile(Instance.currentRunId, CurrentSave);
+        var updated = new SaveOverrides
+        {
+            saveInfo = save.saveInfo.CopyForEdit(),
+            npcs = new Dictionary<string, NpcOverride>(save.npcs)
+        };
+        updated.npcs[key] = draft.CopyForEdit();
+        if (reversePairKey != null && updated.npcs.TryGetValue(reversePairKey, out var other)
+            && other.relationships.ContainsKey(key))
+        {
+            var reverse = other.CopyForEdit();
+            reverse.relationships.Remove(key);
+            updated.npcs[reversePairKey] = reverse;
+        }
+        updated.saveInfo.npcOverrideCount = updated.npcs.Count;
+        Instance.WriteSaveFile(Instance.currentRunId, updated);
+        save.saveInfo = updated.saveInfo;
+        save.npcs = updated.npcs;
     }
 
     private void UpdateCurrentSaveMetadata()
@@ -1054,6 +945,9 @@ public sealed class Plugin : BaseUnityPlugin
                     string runId = string.IsNullOrWhiteSpace(save.saveInfo.runId)
                         ? Path.GetFileNameWithoutExtension(path)
                         : save.saveInfo.runId;
+                    if (!string.Equals(Path.GetFullPath(path), Path.GetFullPath(GetSavePath(runId)),
+                            StringComparison.OrdinalIgnoreCase))
+                        throw new InvalidDataException("Save run ID does not match its file name.");
                     save.saveInfo.runId = runId;
                     Database.saves[runId] = save;
                 }
@@ -1165,7 +1059,8 @@ public sealed class Plugin : BaseUnityPlugin
     private static SaveOverrides NormalizeSave(SaveOverrides save)
     {
         save.saveInfo ??= new SaveInfo();
-        save.npcs ??= new Dictionary<string, NpcOverride>();
+        if (save.npcs == null)
+            throw new InvalidDataException("Missing NPC override map.");
         // Disable legacy numeric locks. Old numbers remain only in JSON;
         // the UI reads live NPC values and background hooks never replay them.
         foreach (NpcOverride npc in save.npcs.Values)
@@ -1177,7 +1072,9 @@ public sealed class Plugin : BaseUnityPlugin
                     || entry.lore == null || entry.nouns == null || entry.verbs == null
                     || entry.adjectives == null || entry.keywords == null)
                 || npc.relationships.Values.Any(relation => relation == null)
-                || npc.routines.Values.Any(routine => routine == null))
+                || npc.routines.Values.Any(routine => routine == null
+                    || routine.pathingActivity == null || routine.activity == null
+                    || routine.visibleActivity == null))
                 throw new InvalidDataException("An NPC override contains null data.");
             npc.playerRelationshipEnabled = false;
         }
@@ -1207,6 +1104,8 @@ public sealed class SaveOverrides
 
 public sealed class SaveInfo
 {
+    internal SaveInfo CopyForEdit() => (SaveInfo)MemberwiseClone();
+
     public string runId = "";
     public string playerName = "";
     public string lastSeenLocal = "";
@@ -1217,13 +1116,18 @@ public sealed class SaveInfo
     public int npcOverrideCount;
 }
 
-public sealed class RoutineCatalogDatabase
-{
-    public Dictionary<string, Dictionary<string, string>> npcs = new();
-}
-
 public sealed class NpcOverride
 {
+    // Entries are replaced, not mutated, by the editor. Knowledge uses a
+    // copy-on-write list so unchanged word-cloud jobs retain their identity.
+    internal NpcOverride CopyForEdit()
+    {
+        var copy = (NpcOverride)MemberwiseClone();
+        copy.relationships = new Dictionary<string, RelationshipOverride>(relationships);
+        copy.routines = new Dictionary<string, RoutineOverride>(routines);
+        return copy;
+    }
+
     public bool descriptionEnabled;
     public string publicDescription = "";
     public string privateDescription = "";
@@ -1260,6 +1164,8 @@ public sealed class RelationshipOverride
 
 public sealed class RoutineOverride
 {
+    internal RoutineOverride CopyForEdit() => (RoutineOverride)MemberwiseClone();
+
     public int targetX;
     public int targetY;
     public string pathingActivity = "";
@@ -1285,11 +1191,11 @@ internal static class CustomRoutineSelectorGuardPatch
     {
         try
         {
-            if (NeuralNPC.neuralNPCs == null ||
+            if (__1 <= NPCName.Orson || NeuralNPC.neuralNPCs == null ||
                 !NeuralNPC.neuralNPCs.TryGetValue(__1, out NeuralNPC npc) ||
                 npc == null ||
                 !npc.TryGetComponent(out CustomNPCHandler handler) ||
-                handler == null ||
+                handler == null || string.IsNullOrWhiteSpace(handler.customContentName) ||
                 !CustomContentDefinition_NPC.loaded.TryGetValue(
                     handler.customContentName,
                     out CustomContentDefinition_NPC definition))
@@ -1322,70 +1228,34 @@ internal static class CustomRoutineSelectorGuardPatch
     }
 }
 
-[HarmonyPatch(typeof(NPCRoutineLibrary), nameof(NPCRoutineLibrary.GetNPCRoutine))]
-internal static class RoutinePatch
+[HarmonyPatch(typeof(SerializationManager), nameof(SerializationManager.Load))]
+internal static class SaveTransitionPatch
 {
-    [HarmonyPostfix]
-    private static void ApplyEditedRoutine(
-        NPCName __1,
-        ref NPCRoutine __result)
-    {
-        if (__result != null)
-        {
-            Plugin.RememberOriginalRoutineKey(__result);
-            if (NeuralNPC.neuralNPCs != null
-                && NeuralNPC.neuralNPCs.TryGetValue(
-                    __1, out NeuralNPC npc)
-                && npc != null)
-            {
-                Plugin.ObserveRoutine(
-                    Plugin.GetNpcStorageKey(npc), __result);
-                Plugin.ApplyRoutineOverride(npc, __result);
-            }
-            else if (__1 <= NPCName.Orson)
-            {
-                string baseNpcKey = Plugin.GetBaseNpcStorageKey(__1);
-                Plugin.ObserveRoutine(baseNpcKey, __result);
-                Plugin.ApplyRoutineOverride(__1, __result);
-            }
-        }
-    }
+    [HarmonyPrefix]
+    private static void BeforeLoad() => Plugin.Instance.BeforeLoad();
 }
 
-[HarmonyPatch(
-    typeof(NPCRoutineExecutor),
-    nameof(NPCRoutineExecutor.StartNPCRoutine))]
+[HarmonyPatch(typeof(NPCRoutineExecutor), nameof(NPCRoutineExecutor.Deserialize))]
+internal static class LoadedRoutinePatch
+{
+    [HarmonyPostfix]
+    private static void TrackRoutine(NPCRoutineExecutor __instance) =>
+        Plugin.TrackLoadedRoutine(__instance);
+}
+
+// Leave library queries untouched: both DebugUI and this editor use them
+// for previews. Only apply overrides when the executor starts normal work.
+[HarmonyPatch(typeof(NPCRoutineExecutor), nameof(NPCRoutineExecutor.StartNPCRoutine))]
 internal static class ActiveRoutineStartPatch
 {
     [HarmonyPrefix]
-    private static void RememberActiveBaseRoutine(
-        NPCRoutineExecutor __instance,
-        NPCRoutine newRoutine)
+    private static void ApplyNormalRoutine(NPCRoutineExecutor __instance, NPCRoutine newRoutine)
     {
-        Plugin.ObserveActiveBaseRoutine(__instance, newRoutine);
-    }
-}
-
-[HarmonyPatch(
-    typeof(NPCRoutineExecutor),
-    nameof(NPCRoutineExecutor.Deserialize))]
-internal static class ActiveRoutineDeserializePatch
-{
-    [HarmonyPostfix]
-    private static void RememberLoadedActiveBaseRoutine(
-        NPCRoutineExecutor __instance)
-    {
-        Plugin.RecoverSavedRoutineIdentity(
-            __instance.neuralNPC, __instance.currentRoutine);
-        Plugin.ObserveActiveBaseRoutine(
-            __instance, __instance.currentRoutine);
-        if (__instance.neuralNPC != null
-            && __instance.currentRoutine != null)
-        {
-            Plugin.ApplyRoutineOverride(
-                __instance.neuralNPC,
-                __instance.currentRoutine);
-        }
+        if (newRoutine == null || SerializationManager.loadingSave
+            || __instance.IsCurrentRoutineOverrideRoutine()
+            || !Plugin.IsRegistered(__instance.neuralNPC))
+            return;
+        Plugin.ApplyRoutineOverride(__instance.neuralNPC, newRoutine);
     }
 }
 
@@ -1400,9 +1270,9 @@ internal static class DescriptionPatch
         bool isPrivate,
         ref string __result)
     {
-        if (!Plugin.TryGetActiveOverride(
+        if (Plugin.SuppressDescriptionOverride || Player.Instance == null
+            || !Plugin.TryGetActiveOverride(
                 Plugin.GetNpcStorageKey(__instance), out NpcOverride data)
-            || Plugin.SuppressDescriptionOverride
             || !data.descriptionEnabled)
         {
             return;
@@ -1436,6 +1306,9 @@ internal static class NpcStartPatch
 [HarmonyPatch(typeof(CustomNPCManager), "SpawnInNPCs")]
 internal static class CustomNpcRegistrationPatch
 {
+    [HarmonyPrefix]
+    private static void BeforeRegistration() => Plugin.ClearKnowledgeOverlays();
+
     [HarmonyPostfix]
     [HarmonyPriority(Priority.Last)]
     private static void ReapplyAfterCustomNpcRegistration()
@@ -1453,13 +1326,17 @@ internal static class KnowledgeSynchronizationPatch
     [HarmonyPrefix]
     private static void SynchronizeLiveKnowledge(NPCName npcName)
     {
+        if (SerializationManager.loadingSave)
+            return;
         Plugin.Instance.RefreshSaveIdentity();
         if (NeuralNPC.neuralNPCs != null
             && NeuralNPC.neuralNPCs.TryGetValue(
                 npcName, out NeuralNPC npc)
-            && npc != null)
+            && npc != null
+            && Plugin.TryGetActiveOverride(Plugin.GetNpcStorageKey(npc), out var data)
+            && data.knowledge.Count != 0)
         {
-            Plugin.ApplyNpcOverride(npc);
+            Plugin.ApplyKnowledgeOverrides(npc, data);
         }
     }
 }
@@ -1489,16 +1366,20 @@ internal static class PlayerRelationshipTitleCombinedPromptPatch
     [HarmonyPriority(Priority.Last)]
     private static void ReplaceRelationshipInCompletedPrompt(
         NeuralNPC __instance,
-        ref Task<string> __result)
+        bool __1, ref Task<string> __result)
     {
-        __result = ReplaceRelationshipAsync(__instance, __result);
+        if (!__1 && Plugin.IsRegistered(__instance)
+            && Plugin.GetPlayerRelationshipTitleStatement(__instance).Length != 0)
+            __result = ReplaceRelationshipAsync(__instance, __result, Plugin.CurrentSave);
     }
 
     private static async Task<string> ReplaceRelationshipAsync(
         NeuralNPC npc,
-        Task<string> originalPromptTask)
+        Task<string> originalPromptTask, SaveOverrides save)
     {
         string prompt = await originalPromptTask;
+        if (!Plugin.IsActiveKnowledgeSave(save) || !Plugin.IsRegistered(npc))
+            return prompt;
         string title = Plugin.GetPlayerRelationshipTitleStatement(npc);
         if (string.IsNullOrWhiteSpace(title)
             || Player.Instance == null)
@@ -1526,6 +1407,9 @@ internal static class PlayerRelationshipTitleCombinedPromptPatch
                 StringComparison.Ordinal);
             if (relationshipEnd >= relationshipStart)
             {
+                if (prompt.IndexOf(title, relationshipStart, relationshipEnd - relationshipStart,
+                        StringComparison.Ordinal) >= 0)
+                    return prompt;
                 prompt =
                     prompt.Substring(0, relationshipStart)
                     + "\n"

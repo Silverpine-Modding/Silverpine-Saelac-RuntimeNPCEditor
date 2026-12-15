@@ -39,6 +39,62 @@ Check(EditorDataRules.KnowledgeNamesMatch("%NAME%'s friend", "tini's friend",
 Check(!EditorDataRules.KnowledgeNamesMatch("Miyo's spouse", "Other's spouse",
     "Miyo", "Tini"), "Distinct knowledge entries merged.");
 
+foreach (string? invalid in new string?[] { null, "", " ", "None", "custom:", "custom:  " })
+    Check(!EditorDataRules.IsUsableOwner(invalid), "Unregistered NPC accepted.");
+Check(EditorDataRules.CustomNpcKey("Seraphine") == "custom:Seraphine"
+    && EditorDataRules.CustomNpcKey("  ") == "", "Custom identity not stable.");
+
+var rows = new List<(string Key, string Source, bool Active)>();
+var preview = new RoutinePreview<string>(key => key, (key, source, active) => rows.Add((key, source, active)));
+preview.Add("sleep", "ACTIVE", true);
+preview.Add("sleep", "DEFINED");
+preview.Add("work", "DEFINED");
+int rng = 17;
+var hours = new List<int>();
+string? Select(int hour)
+{
+    hours.Add(hour);
+    rng++;
+    return hour switch { 6 or 7 => "bake", 8 => "work", 22 => "sleep", _ => null };
+}
+preview.AddSchedule(true, Select, () => rng, state => rng = state);
+Check(hours.Count == 0 && rng == 17, "Custom preview called the Lua selector.");
+preview.AddSchedule(false, Select, () => rng, state => rng = state);
+Check(hours.SequenceEqual(Enumerable.Range(0, 24)), "Base-game schedule lookup missed an hour.");
+Check(rng == 17, "Preview advanced gameplay RNG.");
+preview.AddSaved(new Dictionary<string, int> { ["work"] = 1, ["storm"] = 2 },
+    (key, value) => value == 2 ? key : throw new Exception("Rebuilt a duplicate saved action."));
+Check(rows.SequenceEqual(new[] { ("sleep", "ACTIVE", true), ("work", "DEFINED", false),
+    ("bake", "06:00", false), ("storm", "SAVED", false) }), "Incorrect routine ordering or deduplication.");
+try
+{
+    preview.AddSchedule(false, _ => { rng++; throw new InvalidOperationException(); },
+        () => rng, state => rng = state);
+}
+catch (InvalidOperationException) { }
+Check(rng == 17, "Failed preview did not restore RNG.");
+
+var overlay = new KnowledgeOverlay<object>();
+object original = new(), untouched = new(), installed = new(), added = new(), external = new(), revision = new();
+var live = new List<object> { original, untouched };
+overlay.Install(live, 0, installed);
+overlay.Install(live, -1, added);
+overlay.Finish(live, revision, "Player");
+Check(overlay.IsCurrent(live, revision, "Player"), "Unchanged knowledge needs no rebuild.");
+Check(!overlay.IsCurrent(live, revision, "Renamed") && !overlay.IsCurrent(live, new object(), "Player"),
+    "A rename or revised knowledge did not invalidate the overlay.");
+Check(overlay.Originals(live).SequenceEqual(new[] { original, untouched })
+    && live.SequenceEqual(new[] { installed, untouched, added }), "Original view modified live knowledge.");
+live.Insert(0, external);
+overlay.Clear(live);
+Check(live.SequenceEqual(new[] { external, original, untouched }), "Lost unrelated changes during cleanup.");
+overlay.Install(live, 1, installed);
+overlay.Finish(live, revision, "Player");
+live[1] = added;
+Check(!overlay.IsCurrent(live, revision, "Player"), "Same-size replacement was not detected.");
+overlay.Clear(live);
+Check(ReferenceEquals(live[1], added), "Cleanup overwrote a third party replacement.");
+
 string fixture = Path.Combine(Path.GetTempPath(), "NPCEditor-regression-" + Guid.NewGuid().ToString("N"));
 Directory.CreateDirectory(fixture);
 try
@@ -98,4 +154,20 @@ Check(!window.Methods.Any(method => method.Name == "RestorePlayerRelationshipPro
     "The retired repair action must not be present.");
 Check(window.Fields.Single(f => f.Name == "playerRelationshipTotalCap").FieldType.Name == "Button",
     "Total cap regressed to a free-text input.");
-Console.WriteLine($"PASS: {checks} checks (native numeric rules, knowledge identity, atomic files, compiled relationship write paths).");
+bool Calls(MethodDefinition method, string target) => method.Body.Instructions.Any(
+    i => i.Operand is MethodReference called && called.Name == target);
+Check(!types.Any(t => t.Name.Contains("RoutineCatalog")) && !methods.Any(m =>
+    m.Name.Contains("ObserveRoutine") || m.Name.Contains("Catalog")
+    || m.Body.Instructions.Any(i => i.Operand is string s && s.Contains("routine-catalog"))),
+    "The compiled plugin still contains a permanent routine catalog.");
+Check(methods.Count(m => Calls(m, "GetNPCRoutine")) == 1
+    && methods.Single(m => Calls(m, "GetNPCRoutine")).Name.Contains("ResolveRoutines"),
+    "Hourly lookups should run only in the live routine browser.");
+Check(!Calls(methods.Single(m => m.Name == "SynchronizeLiveKnowledge"), "ApplyNpcOverride"),
+    "Conversation synchronization replays other overrides.");
+Check(!Calls(window.Methods.Single(m => m.Name == "SavePlayerRelationship"), "CommitNpcData"),
+    "One-time player values must not create an override.");
+Check(Calls(methods.Single(m => m.Name == "ApplyNormalRoutine"), "IsCurrentRoutineOverrideRoutine")
+    && Calls(methods.Single(m => m.Name == "RestoreLoadedRoutine"), "IsCurrentRoutineOverrideRoutine"),
+    "A scripted routine could be overwritten.");
+Console.WriteLine($"PASS: {checks} checks (live routines, knowledge, save files, relationships, compiled hooks).");

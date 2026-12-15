@@ -25,7 +25,7 @@ internal sealed class NativeNPCEditorWindow : MonoBehaviour
 
     private sealed class RoutineChoice
     {
-        internal int Hour;
+        internal string Source = "";
         internal NPCRoutine Routine = null!;
         internal bool Active;
     }
@@ -65,6 +65,9 @@ internal sealed class NativeNPCEditorWindow : MonoBehaviour
     private TextMeshProUGUI title = null!;
     private TextMeshProUGUI status = null!;
     private NeuralNPC? npc;
+    private SaveOverrides boundSave = null!;
+    private string draftKey = "";
+    private NpcOverride? draft;
     private EditorTab tab;
     private int npcPage;
     private int routinePage;
@@ -124,6 +127,7 @@ internal sealed class NativeNPCEditorWindow : MonoBehaviour
             root.AddComponent<NativeNPCEditorWindow>();
         try
         {
+            window.boundSave = Plugin.CurrentSave;
             window.inventory = inventory;
             window.close = close;
             window.buttonTemplate = template;
@@ -297,7 +301,15 @@ internal sealed class NativeNPCEditorWindow : MonoBehaviour
             SetButtonLabel(button, captured.GetFinalName());
             button.onClick.AddListener(() =>
             {
+                if (!Plugin.IsRegistered(captured))
+                {
+                    RefreshNpcButtons();
+                    return;
+                }
                 npc = captured;
+                selectedKnowledge = knowledgePage = 0;
+                selectedRelationship = relationshipPage = 0;
+                relationshipTarget = null;
                 title.text = "NPC Editor - " + captured.GetFinalName();
                 status.text = "";
                 ShowTab(tab);
@@ -307,9 +319,13 @@ internal sealed class NativeNPCEditorWindow : MonoBehaviour
 
     private void ShowTab(EditorTab target)
     {
+        if (tab != target && (target == EditorTab.Relationships
+            || target == EditorTab.DynamicRelationships))
+            relationshipPage = selectedRelationship / (target == EditorTab.Relationships ? 6 : 8);
         tab = target;
+        draft = null;
         ClearPage();
-        if (npc == null)
+        if (npc == null || !Plugin.IsRegistered(npc))
         {
             CreatePageText(
                 "No enabled NPCs are loaded.",
@@ -318,6 +334,7 @@ internal sealed class NativeNPCEditorWindow : MonoBehaviour
                 26);
             return;
         }
+        draftKey = Plugin.GetNpcStorageKey(npc);
         title.text = "NPC Editor - " + npc.GetFinalName();
         switch (target)
         {
@@ -383,7 +400,7 @@ internal sealed class NativeNPCEditorWindow : MonoBehaviour
                 data.descriptionEnabled = true;
                 data.publicDescription = publicDescription.text.Trim();
                 data.privateDescription = privateDescription.text.Trim();
-                Plugin.Commit();
+                CommitNpcData();
                 status.text = "Description override saved.";
             });
         CreatePageButton(
@@ -393,7 +410,7 @@ internal sealed class NativeNPCEditorWindow : MonoBehaviour
             () =>
             {
                 data.descriptionEnabled = false;
-                Plugin.Commit();
+                CommitNpcData();
                 ShowTab(EditorTab.Description);
                 status.text = "Game descriptions restored.";
             });
@@ -422,8 +439,8 @@ internal sealed class NativeNPCEditorWindow : MonoBehaviour
             {
                 data.personalityEnabled = true;
                 data.personalityTraits = personality.text.Trim();
-                Plugin.ApplyNpcOverride(npc!);
-                Plugin.Commit();
+                CommitNpcData();
+                Plugin.ApplyPersonality(npc!, data);
                 status.text = "Personality override saved and applied.";
             });
         CreatePageButton(
@@ -433,9 +450,10 @@ internal sealed class NativeNPCEditorWindow : MonoBehaviour
             () =>
             {
                 data.personalityEnabled = false;
-                Plugin.Commit();
-                status.text =
-                    "Override disabled; the original returns after reload.";
+                CommitNpcData();
+                Plugin.ApplyPersonality(npc!, data);
+                ShowTab(EditorTab.Personality);
+                status.text = "Personality override disabled.";
             });
     }
 
@@ -455,10 +473,10 @@ internal sealed class NativeNPCEditorWindow : MonoBehaviour
                     isPublic = entry.isPublic,
                     wordCloudDirty = entry.wordCloud.IsEmpty(),
                     playerNameResolvedInWordCloud = true,
-                    nouns = entry.wordCloud.nouns.ToList(),
-                    verbs = entry.wordCloud.verbs.ToList(),
-                    adjectives = entry.wordCloud.adjectives.ToList(),
-                    keywords = entry.wordCloud.keywords.ToList()
+                    nouns = entry.wordCloud.nouns,
+                    verbs = entry.wordCloud.verbs,
+                    adjectives = entry.wordCloud.adjectives,
+                    keywords = entry.wordCloud.keywords
                 }));
         }
         foreach (KnowledgeOverride edited in GetNpcData().knowledge)
@@ -481,17 +499,15 @@ internal sealed class NativeNPCEditorWindow : MonoBehaviour
             selectedKnowledge, 0, Mathf.Max(0, entries.Count - 1));
         int knowledgePages = Mathf.Max(1, Mathf.CeilToInt(entries.Count / 6f));
         knowledgePage = Mathf.Clamp(knowledgePage, 0, knowledgePages - 1);
+        if (selectedKnowledge / 6 != knowledgePage)
+            selectedKnowledge = knowledgePage * 6;
         for (int index = 0; index < 6; index++)
         {
             int entryIndex = knowledgePage * 6 + index;
             if (entryIndex >= entries.Count)
                 break;
             int captured = entryIndex;
-            bool isModEntry = GetNpcData().knowledge.Any(
-                edited => string.Equals(
-                    edited.entryName,
-                    entries[entryIndex].entryName,
-                    StringComparison.OrdinalIgnoreCase));
+            bool isModEntry = GetNpcData().knowledge.Contains(entries[entryIndex]);
             Button button = CreatePageButton(
                 (isModEntry ? "[MOD] " : "")
                     + entries[entryIndex].entryName,
@@ -566,24 +582,20 @@ internal sealed class NativeNPCEditorWindow : MonoBehaviour
         {
             NpcOverride data = GetNpcData();
             string name = knowledgeName!.text.Trim();
-            KnowledgeOverride? previous = data.knowledge.FirstOrDefault(
-                entry => string.Equals(
-                    entry.entryName, selectedKnowledgeOriginalName,
+            var entries = GetKnowledgeEntries();
+            KnowledgeOverride? previous = entries.FirstOrDefault(
+                entry => string.Equals(entry.entryName, selectedKnowledgeOriginalName,
                     StringComparison.OrdinalIgnoreCase));
-            previous ??= GetKnowledgeEntries().FirstOrDefault(
-                entry => string.Equals(
-                    entry.entryName, selectedKnowledgeOriginalName,
-                    StringComparison.OrdinalIgnoreCase));
+            if (entries.Any(entry => !ReferenceEquals(entry, previous)
+                && Plugin.KnowledgeNamesMatch(entry.entryName, name, npc!.GetFinalName())))
+            {
+                status.text = "An entry with that name already exists. Select it to edit it.";
+                return;
+            }
             string lore = knowledgeLore!.text.Trim();
             bool textChanged = EditorDataRules.KnowledgeTextChanged(
                 previous?.entryName, previous?.lore, name, lore);
-            data.knowledge.RemoveAll(entry => string.Equals(
-                entry.entryName, selectedKnowledgeOriginalName,
-                StringComparison.OrdinalIgnoreCase)
-                || string.Equals(
-                    entry.entryName, name,
-                    StringComparison.OrdinalIgnoreCase));
-            data.knowledge.Add(new KnowledgeOverride
+            var replacement = new KnowledgeOverride
             {
                 entryName = name,
                 lore = lore,
@@ -605,9 +617,15 @@ internal sealed class NativeNPCEditorWindow : MonoBehaviour
                 keywords = textChanged
                     ? new List<string>()
                     : previous!.keywords.ToList()
-            });
-            Plugin.ApplyNpcOverride(npc!);
-            Plugin.Commit();
+            };
+            int index = previous == null ? -1 : data.knowledge.IndexOf(previous);
+            data.knowledge = new List<KnowledgeOverride>(data.knowledge);
+            if (index < 0)
+                data.knowledge.Add(replacement);
+            else
+                data.knowledge[index] = replacement;
+            CommitNpcData();
+            Plugin.ApplyKnowledgeOverrides(npc!, data);
             List<KnowledgeOverride> refreshed = GetKnowledgeEntries();
             selectedKnowledge = Mathf.Max(
                 0,
@@ -657,30 +675,30 @@ internal sealed class NativeNPCEditorWindow : MonoBehaviour
             status.text = "Select a saved [MOD] entry before deleting.";
             return;
         }
-        string name = entries[selectedKnowledge].entryName;
-        int removed = GetNpcData().knowledge.RemoveAll(
-            entry => string.Equals(
-                entry.entryName, name,
-                StringComparison.OrdinalIgnoreCase));
+        NpcOverride data = GetNpcData();
+        data.knowledge = new List<KnowledgeOverride>(data.knowledge);
+        int removed = data.knowledge.RemoveAll(entry =>
+            ReferenceEquals(entry, entries[selectedKnowledge])
+            && entry.entryName == selectedKnowledgeOriginalName);
         if (removed == 0)
         {
             status.text = "This is a game-provided knowledge entry. "
                 + "Only entries marked [MOD] can be deleted.";
             return;
         }
-        Plugin.ApplyNpcOverride(npc!);
-        Plugin.Commit();
-        selectedKnowledge = 0;
+        CommitNpcData();
+        Plugin.ApplyKnowledgeOverrides(npc!, data);
         ShowTab(EditorTab.Knowledge);
         status.text = "Mod knowledge entry deleted.";
     }
 
     private void RestoreKnowledgeDefaults()
     {
-        GetNpcData().knowledge.Clear();
-        Plugin.ApplyNpcOverride(npc!);
-        Plugin.Commit();
-        selectedKnowledge = 0;
+        var data = GetNpcData();
+        data.knowledge = new List<KnowledgeOverride>();
+        CommitNpcData();
+        Plugin.ApplyKnowledgeOverrides(npc!, data);
+        selectedKnowledge = knowledgePage = 0;
         ShowTab(EditorTab.Knowledge);
         status.text = "Game knowledge entries restored.";
     }
@@ -722,6 +740,8 @@ internal sealed class NativeNPCEditorWindow : MonoBehaviour
             Mathf.Max(1, Mathf.CeilToInt(targets.Count / 6f));
         relationshipPage = Mathf.Clamp(
             relationshipPage, 0, relationshipPages - 1);
+        if (selectedRelationship / 6 != relationshipPage)
+            selectedRelationship = relationshipPage * 6;
         for (int index = 0; index < 6; index++)
         {
             int targetIndex = relationshipPage * 6 + index;
@@ -763,13 +783,14 @@ internal sealed class NativeNPCEditorWindow : MonoBehaviour
         {
             relation = new RelationshipOverride
             {
-                level = (int)npc!.relationships[selectedTarget.npcName],
+                level = npc!.relationships.TryGetValue(selectedTarget.npcName,
+                    out NPCRelationship current) ? (int)current : (int)NPCRelationship.Stranger,
                 customName = npc.customRelationshipNames.TryGetValue(
                     selectedTarget.npcName, out string label) ? label : ""
             };
         }
         relationshipLevel = relation.level;
-        CreatePageText("NPC Relationship", new Vector2(245f, 75f),
+        CreatePageText("Relationship with " + selectedTarget.GetFinalName(), new Vector2(245f, 75f),
             new Vector2(500f, 35f), 22);
         CreatePageButton(
             ((NPCRelationship)relationshipLevel).ToString()
@@ -866,6 +887,8 @@ internal sealed class NativeNPCEditorWindow : MonoBehaviour
             selectedRelationship, 0, Mathf.Max(0, targets.Count - 1));
         int pages = Mathf.Max(1, Mathf.CeilToInt(targets.Count / 8f));
         relationshipPage = Mathf.Clamp(relationshipPage, 0, pages - 1);
+        if (selectedRelationship / 8 != relationshipPage)
+            selectedRelationship = relationshipPage * 8;
         for (int index = 0; index < 8; index++)
         {
             int targetIndex = relationshipPage * 8 + index;
@@ -1084,16 +1107,9 @@ internal sealed class NativeNPCEditorWindow : MonoBehaviour
             status.text = error;
             return;
         }
-        NpcOverride data = GetNpcData();
-        data.playerRelationshipEnabled = false;
-        data.playerRelationshipLevel = level;
-        data.playerRelationshipDailyCap = daily;
-        data.playerRelationshipTotalCap = total;
         npc!.relationshipLevel = level;
         npc.relationshipLevelDailyCap = daily;
         npc.relationshipLevelTotalCap = total;
-        Plugin.Commit();
-        ShowTab(EditorTab.Relationships);
         status.text = "Applied once; normal progression continues. Save the game to keep these values.";
     }
 
@@ -1101,7 +1117,7 @@ internal sealed class NativeNPCEditorWindow : MonoBehaviour
     {
         GetNpcData().playerRelationshipTitle =
             playerRelationshipTitle!.text.Trim();
-        Plugin.Commit();
+        CommitNpcData();
         status.text = string.IsNullOrWhiteSpace(
             playerRelationshipTitle.text)
             ? "Custom player relationship title removed."
@@ -1114,16 +1130,16 @@ internal sealed class NativeNPCEditorWindow : MonoBehaviour
             return;
         if (!refreshOnly)
         {
-            DynamicRelationshipBridge.NotifyExternalOverride(npc!, target);
-            RemoveStoredPairOverrides(target);
-            GetNpcData().relationships[Plugin.GetNpcStorageKey(target)] =
+            string key = Plugin.GetNpcStorageKey(target);
+            GetNpcData().relationships[key] =
                 new RelationshipOverride
                 {
                     level = relationshipLevel,
                     customName = customRelationshipName!.text.Trim()
                 };
-            Plugin.ApplyNpcOverride(npc!);
-            Plugin.Commit();
+            CommitNpcData(key);
+            DynamicRelationshipBridge.NotifyExternalOverride(npc!, target);
+            Plugin.ApplyNpcRelationshipOverrides(npc!, GetNpcData());
             status.text = "NPC relationship saved symmetrically.";
         }
         ShowTab(EditorTab.Relationships);
@@ -1133,8 +1149,14 @@ internal sealed class NativeNPCEditorWindow : MonoBehaviour
     {
         if (!TryGetRelationshipTarget(out NeuralNPC target))
             return;
-        RemoveStoredPairOverrides(target);
-        Plugin.Commit();
+        if (!HasStoredPairOverride(target))
+        {
+            status.text = "There is no editor override for this pair.";
+            return;
+        }
+        string key = Plugin.GetNpcStorageKey(target);
+        GetNpcData().relationships.Remove(key);
+        CommitNpcData(key);
         bool resumed = DynamicRelationshipBridge.Resume(npc!, target);
         ShowTab(EditorTab.Relationships);
         status.text = resumed
@@ -1146,19 +1168,10 @@ internal sealed class NativeNPCEditorWindow : MonoBehaviour
     {
         target = relationshipTarget!;
         if (npc != null && target != null && target != npc
-            && GetNpcs().Contains(target))
+            && target.isActiveAndEnabled && Plugin.IsRegistered(target))
             return true;
         status.text = "The selected NPC is no longer available. Select a pair again.";
         return false;
-    }
-
-    private void RemoveStoredPairOverrides(NeuralNPC target)
-    {
-        string firstKey = Plugin.GetNpcStorageKey(npc!);
-        string secondKey = Plugin.GetNpcStorageKey(target);
-        GetNpcData().relationships.Remove(secondKey);
-        if (Plugin.CurrentSave.npcs.TryGetValue(secondKey, out NpcOverride other))
-            other.relationships.Remove(firstKey);
     }
 
     private bool HasStoredPairOverride(NeuralNPC target) =>
@@ -1286,6 +1299,7 @@ internal sealed class NativeNPCEditorWindow : MonoBehaviour
 
     private void BuildRoutinePage()
     {
+        status.text = "";
         ResolveRoutines();
         for (int index = 0; index < 7; index++)
         {
@@ -1371,68 +1385,76 @@ internal sealed class NativeNPCEditorWindow : MonoBehaviour
             new Vector2(170f, 50f),
             RemoveRoutine);
         CreatePageButton(
-            "Analyze / Catalog",
+            "Refresh",
             new Vector2(425f, -145f),
             new Vector2(170f, 50f),
-            AnalyzeSelectedRoutine);
+            () => ShowTab(EditorTab.Routines));
         RefreshRoutineButtons();
+        if (routines.Count == 0)
+            status.text = "No normal routines are available for this NPC right now.";
     }
 
     private void ResolveRoutines()
     {
         routines.Clear();
-        var seen = new HashSet<string>();
-        selectedRoutine = 0;
-        routinePage = 0;
-        NPCRoutineExecutor? executor =
-            npc!.GetComponent<NPCRoutineExecutor>();
-        if (executor?.currentRoutine != null)
-        {
-            seen.Add(Plugin.GetRoutineKey(executor.currentRoutine));
-            routines.Add(new RoutineChoice
+        selectedRoutine = routinePage = 0;
+        if (!Plugin.IsRegistered(npc))
+            return;
+        var rows = new RoutinePreview<NPCRoutine>(Plugin.GetRoutineKey,
+            (routine, source, active) => routines.Add(new RoutineChoice
             {
-                Hour = -1,
-                Routine = executor.currentRoutine,
-                Active = true
-            });
-        }
+                Source = source, Routine = routine, Active = active
+            }));
 
+        NPCRoutineExecutor? executor = npc!.GetComponent<NPCRoutineExecutor>();
+        if (executor != null && !executor.IsCurrentRoutineOverrideRoutine())
+            rows.Add(executor.currentRoutine, "ACTIVE", true);
+
+        // Definitions are read-only here. Saving changes the per-run override,
+        // never the definition or a newly previewed routine.
         if (CustomContentDefinition_NPC.loaded.TryGetValue(
                 npc.GetFinalName(), out CustomContentDefinition_NPC definition)
             && Plugin.IsNativeKnowledgeDefinitionActive(npc, definition)
-            && definition.possibleRoutines.Count > 0)
+            && definition.possibleRoutines != null)
         {
-            foreach (NPCRoutine source in definition.possibleRoutines)
-            {
-                NPCRoutine routine = source.DeepClone();
-                Plugin.RememberOriginalRoutineKey(routine);
-                if (!seen.Add(Plugin.GetRoutineKey(routine)))
-                    continue;
-                routines.Add(new RoutineChoice
-                {
-                    Hour = -2,
-                    Routine = routine
-                });
-            }
+            foreach (NPCRoutine routine in definition.possibleRoutines)
+                rows.Add(routine, "DEFINED");
         }
 
-        foreach (NPCRoutine routine in
-            Plugin.GetObservedRoutines(npc))
+        try
         {
-            if (!seen.Add(Plugin.GetRoutineKey(routine)))
-                continue;
-            routines.Add(new RoutineChoice
-            {
-                Hour = -3,
-                Routine = routine
-            });
+            rows.AddSchedule(npc.IsCustomNPC(),
+                hour => NPCRoutineLibrary.GetNPCRoutine(hour, npc.npcName),
+                () => UnityEngine.Random.state, state => UnityEngine.Random.state = state);
         }
+        catch (Exception exception)
+        {
+            Plugin.Log.LogWarning("Could not finish previewing " + npc.GetFinalName()
+                + "'s schedule: " + exception.Message);
+            status.text = "Some routines could not be previewed.";
+        }
+
+        // Conditional activities may be absent today. These are never started.
+        rows.AddSaved(GetNpcData().routines, (key, saved) =>
+        {
+            var preview = new NPCRoutine
+            {
+                activity = saved.activity,
+                pathingActivity = saved.pathingActivity,
+                visibleActivity = saved.visibleActivity,
+                targetPosition = new Vector2Int(saved.targetX, saved.targetY)
+            };
+            Plugin.RememberOriginalRoutineKey(preview, key);
+            return preview;
+        });
     }
 
     private void RefreshRoutineButtons()
     {
         int pages = Mathf.Max(1, Mathf.CeilToInt(routines.Count / 7f));
         routinePage = Mathf.Clamp(routinePage, 0, pages - 1);
+        if (selectedRoutine / 7 != routinePage)
+            selectedRoutine = routinePage * 7;
         for (int index = 0; index < routineButtons.Count; index++)
         {
             int routineIndex = routinePage * 7 + index;
@@ -1444,13 +1466,7 @@ internal sealed class NativeNPCEditorWindow : MonoBehaviour
                 continue;
             }
             RoutineChoice choice = routines[routineIndex];
-            string time = choice.Active
-                ? "ACTIVE"
-                : choice.Hour == -2
-                    ? "DEFINED"
-                : choice.Hour < 0
-                    ? "OBSERVED"
-                : choice.Hour.ToString("00") + ":00";
+            string time = choice.Source;
             string edited = GetNpcData().routines.ContainsKey(
                 Plugin.GetRoutineKey(choice.Routine))
                 ? " [edited]"
@@ -1463,6 +1479,7 @@ internal sealed class NativeNPCEditorWindow : MonoBehaviour
             button.onClick.AddListener(() =>
             {
                 selectedRoutine = captured;
+                status.text = "";
                 LoadRoutineFields();
             });
         }
@@ -1494,7 +1511,6 @@ internal sealed class NativeNPCEditorWindow : MonoBehaviour
             activity!.text = routine.activity;
             visibleActivity!.text = routine.visibleActivity;
         }
-        status.text = string.Empty;
     }
 
     private void SaveRoutine()
@@ -1510,7 +1526,7 @@ internal sealed class NativeNPCEditorWindow : MonoBehaviour
         if (choice.Active)
         {
             NPCRoutineExecutor? activeExecutor = npc!.GetComponent<NPCRoutineExecutor>();
-            if (activeExecutor == null
+            if (activeExecutor == null || activeExecutor.IsCurrentRoutineOverrideRoutine()
                 || !ReferenceEquals(activeExecutor.currentRoutine, choice.Routine))
             {
                 ShowTab(EditorTab.Routines);
@@ -1532,28 +1548,30 @@ internal sealed class NativeNPCEditorWindow : MonoBehaviour
                 originalActivity = choice.Routine.activity,
                 originalVisibleActivity = choice.Routine.visibleActivity
             };
-            npcData.routines[key] = data;
         }
+        else
+            data = data.CopyForEdit();
+        npcData.routines[key] = data;
         data.targetX = x;
         data.targetY = y;
         data.pathingActivity = pathingActivity!.text.Trim();
         data.activity = activity!.text.Trim();
         data.visibleActivity = visibleActivity!.text.Trim();
-        Plugin.Commit();
+        CommitNpcData();
         if (choice.Active)
         {
             NPCRoutineExecutor executor =
                 npc!.GetComponent<NPCRoutineExecutor>();
             if (!executor.IsCurrentRoutineOverrideRoutine())
             {
-                Plugin.ApplyRoutineOverride(npc, choice.Routine);
                 executor.StartNPCRoutine(choice.Routine);
+                RefreshRoutineButtons();
                 status.text = "Override saved and active routine restarted.";
                 return;
             }
         }
-        status.text = "Routine override saved.";
         RefreshRoutineButtons();
+        status.text = "Routine override saved.";
     }
 
     private void RemoveRoutine()
@@ -1567,28 +1585,20 @@ internal sealed class NativeNPCEditorWindow : MonoBehaviour
                 key, out RoutineOverride removed)
             && npcData.routines.Remove(key))
         {
-            Plugin.Commit();
+            CommitNpcData();
             if (choice.Active)
                 RestoreActiveRoutine(choice, key, removed);
             else
                 status.text = "Routine override removed.";
             string result = status.text;
-            RefreshRoutineButtons();
+            if (choice.Source == "SAVED")
+                routines.RemoveAt(selectedRoutine);
+            if (routines.Count == 0)
+                ShowTab(EditorTab.Routines);
+            else
+                RefreshRoutineButtons();
             status.text = result;
         }
-    }
-
-    private void AnalyzeSelectedRoutine()
-    {
-        if (npc == null || routines.Count == 0)
-        {
-            status.text = "No routine is selected for analysis.";
-            return;
-        }
-
-        RoutineChoice choice = routines[selectedRoutine];
-        status.text = Plugin.AnalyzeAndRecordRoutine(
-            npc, choice.Routine, choice.Active);
     }
 
     private void RestoreActiveRoutine(
@@ -1606,10 +1616,9 @@ internal sealed class NativeNPCEditorWindow : MonoBehaviour
             original.pathingActivity = removed.originalPathingActivity;
             original.activity = removed.originalActivity;
             original.visibleActivity = removed.originalVisibleActivity;
-            Plugin.RememberOriginalRoutineKey(original);
+            Plugin.RememberOriginalRoutineKey(original, key);
         }
-        else if (!Plugin.TryGetOriginalRoutine(
-                     npc!, key, out original))
+        else
         {
             status.text = "Override removed. The original coordinate will "
                 + "return when the game next selects this routine.";
@@ -1646,17 +1655,17 @@ internal sealed class NativeNPCEditorWindow : MonoBehaviour
     private IEnumerator SelectWorldTileCoroutine()
     {
         CanvasGroup group = GetComponent<CanvasGroup>();
-        group.alpha = 0f;
-        group.interactable = false;
-        group.blocksRaycasts = false;
-        bool modToolsWorldInput =
-            Silverpine.ModdingTools.InventoryModTools.BeginWorldInput();
+        bool modToolsWorldInput = false;
         bool pauseWasOpen = PauseMenuManager.Instance != null
             && PauseMenuManager.Instance.open;
         finishWorldSelection = () => RestoreAfterWorldSelection(
             group, modToolsWorldInput, pauseWasOpen);
         try
         {
+            group.alpha = 0f;
+            group.interactable = false;
+            group.blocksRaycasts = false;
+            modToolsWorldInput = Silverpine.ModdingTools.InventoryModTools.BeginWorldInput();
             if (!modToolsWorldInput && PauseMenuManager.Instance != null
                 && PauseMenuManager.Instance.open)
             {
@@ -1738,20 +1747,22 @@ internal sealed class NativeNPCEditorWindow : MonoBehaviour
         bool modToolsWorldInput,
         bool pauseWasOpen)
     {
-        if (modToolsWorldInput)
+        try
         {
-            Silverpine.ModdingTools.InventoryModTools.EndWorldInput();
+            if (modToolsWorldInput)
+                Silverpine.ModdingTools.InventoryModTools.EndWorldInput();
+            else if (pauseWasOpen && PauseMenuManager.Instance != null
+                && !PauseMenuManager.Instance.open && !SerializationManager.loadingSave)
+                PauseMenuManager.Instance.Toggle();
         }
-        else if (pauseWasOpen && PauseMenuManager.Instance != null
-            && !PauseMenuManager.Instance.open)
+        finally
         {
-            PauseMenuManager.Instance.Toggle();
-        }
-        if (group != null)
-        {
-            group.alpha = 1f;
-            group.interactable = true;
-            group.blocksRaycasts = true;
+            if (group != null)
+            {
+                group.alpha = 1f;
+                group.interactable = true;
+                group.blocksRaycasts = true;
+            }
         }
     }
 
@@ -1759,7 +1770,10 @@ internal sealed class NativeNPCEditorWindow : MonoBehaviour
     {
         foreach (GameObject item in pageObjects)
             if (item != null)
+            {
+                item.SetActive(false);
                 Destroy(item);
+            }
         pageObjects.Clear();
         routineButtons.Clear();
         knowledgeButtons.Clear();
@@ -1845,11 +1859,19 @@ internal sealed class NativeNPCEditorWindow : MonoBehaviour
         {
             try
             {
+                if (parent == content && (!Plugin.IsActiveKnowledgeSave(boundSave)
+                    || !Plugin.IsRegistered(npc) || draftKey != Plugin.GetNpcStorageKey(npc!)))
+                {
+                    status.text = "The active save or NPC changed. Reopen the editor.";
+                    return;
+                }
                 callback();
             }
             catch (Exception exception)
             {
                 Plugin.Log.LogError("NPC Editor action failed: " + exception);
+                if (parent == content && Plugin.IsActiveKnowledgeSave(boundSave))
+                    ShowTab(tab);
                 if (status != null)
                     status.text = "Editor action failed; changes may not be saved. See the BepInEx log.";
             }
@@ -1912,19 +1934,21 @@ internal sealed class NativeNPCEditorWindow : MonoBehaviour
 
     private NpcOverride GetNpcData()
     {
-        string key = Plugin.GetNpcStorageKey(npc!);
-        if (!Plugin.CurrentSave.npcs.TryGetValue(
-                key, out NpcOverride data))
+        if (draft == null)
         {
-            data = new NpcOverride();
-            Plugin.CurrentSave.npcs[key] = data;
+            draftKey = Plugin.GetNpcStorageKey(npc!);
+            draft = boundSave.npcs.TryGetValue(draftKey, out var stored)
+                ? stored.CopyForEdit() : new NpcOverride();
         }
-        return data;
+        return draft;
     }
+
+    private void CommitNpcData(string? reversePairKey = null) =>
+        Plugin.Commit(boundSave, draftKey, GetNpcData(), reversePairKey);
 
     private static List<NeuralNPC> GetNpcs() =>
         NeuralNPC.neuralNPCs?.Values
-            .Where(n => n != null && n.isActiveAndEnabled)
+            .Where(n => n != null && n.isActiveAndEnabled && Plugin.IsRegistered(n))
             .OrderBy(n => n.GetFinalName())
             .ToList()
         ?? new List<NeuralNPC>();

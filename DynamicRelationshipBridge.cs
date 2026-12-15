@@ -3,6 +3,7 @@
 using HarmonyLib;
 using System;
 using System.Reflection;
+using System.Collections.Generic;
 
 namespace RuntimeNPCEditor;
 
@@ -66,13 +67,31 @@ internal static class DynamicRelationshipBridge
         }
     }
 
-    private static Type? GetPluginType() =>
+    // Resolve only when a player opens the UI, after plugin registration.
+    // Cache metadata, never availability, configuration or per-save values.
+    private static readonly Type? Backend =
         Type.GetType(PluginTypeName, throwOnError: false)
         ?? AccessTools.TypeByName("DynamicNPCRelationships.Plugin");
+    private static readonly Dictionary<string, MethodInfo?> Methods = new();
 
-    private static MethodInfo? FindMethod(string name) =>
-        GetPluginType()?.GetMethod(
-            name, BindingFlags.Public | BindingFlags.Static);
+    private static MethodInfo? FindMethod(string name)
+    {
+        if (Backend == null)
+            return null;
+        if (!Methods.TryGetValue(name, out var method))
+        {
+            try
+            {
+                method = Backend.GetMethod(name, BindingFlags.Public | BindingFlags.Static);
+            }
+            catch (AmbiguousMatchException)
+            {
+                Plugin.Log.LogWarning($"Cannot select an unambiguous dynamic relationship API for {name}.");
+            }
+            Methods[name] = method;
+        }
+        return method;
+    }
 
     private static bool InvokeBooleanMethod(string name, bool fallback)
     {
